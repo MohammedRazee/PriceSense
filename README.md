@@ -1,245 +1,149 @@
-# PriceSense AI -- Intelligent Competitive Pricing System
-
-------------------------------------------------------------------------
-
-## 1. Problem Statement
-
-In e-commerce markets, competitor prices change frequently. Small and
-mid-size sellers struggle to:
-
--   Monitor competitor prices regularly\
--   Understand pricing trends\
--   Predict price movements\
--   Make informed repricing decisions
-
-Most sellers either manually track competitors or blindly undercut
-prices, both of which are inefficient and risky.
-
-------------------------------------------------------------------------
-
-## 2. Proposed Solution
-
-**PriceSense AI** is a web-based pricing intelligence system that:
-
-1.  Automatically collects competitor pricing data\
-2.  Stores historical price records\
-3.  Analyzes pricing trends and volatility\
-4.  Forecasts short-term price movements\
-5.  Generates intelligent repricing recommendations
-
-The goal is to move from a simple "price tracking tool" to an
-**AI-assisted pricing decision system**.
-
-------------------------------------------------------------------------
-
-## 3. High-Level System Architecture
-
-                    Frontend UI (React Dashboard)
-                                  ↓
-                        Backend API Layer (FastAPI)
-                                  ↓
-                         PostgreSQL Database
-                                  ↓
-            ┌──────────────┬──────────────┬──────────────┐
-            ↓              ↓              ↓
-      Scraping Engine   Scheduler Engine   AI Engine
-     (Data Collection)   (Automation)   (Analytics & ML)
-
-------------------------------------------------------------------------
-
-## 4. Core System Components
-
-### A. Frontend (User Interface)
-
-**Purpose:** - User login and authentication\
-- Add products and competitor URLs\
-- View analytics dashboard\
-- View suggested pricing
-
-**Technology:** - React (Vite)\
-- Chart.js / Recharts\
-- Tailwind CSS
-
-------------------------------------------------------------------------
-
-### B. Backend API Layer
-
-**Purpose:** - Handle authentication\
-- Manage products and competitors\
-- Serve analytics results\
-- Trigger scraping and forecasting
-
-**Technology:** - Python\
-- FastAPI\
-- JWT Authentication\
-- SQLAlchemy ORM
-
-------------------------------------------------------------------------
-
-### C. Database Layer
-
-**Purpose:** - Store users\
-- Store products\
-- Store competitor links\
-- Store historical price logs
-
-**Technology:** - PostgreSQL
-
-All price data will be stored as timestamped snapshots for historical
-analysis.
-
-------------------------------------------------------------------------
-
-### D. Scraping Engine
-
-**Purpose:** - Extract competitor prices automatically\
-- Store price snapshots\
-- Run periodically
-
-**Technology:** - Python\
-- httpx / requests\
-- BeautifulSoup\
-- APScheduler
-
-------------------------------------------------------------------------
-
-### E. AI & Analytics Engine
-
-**Purpose:** - Detect price trends\
-- Measure volatility\
-- Forecast short-term movements\
-- Recommend optimal pricing strategy
-
-**Technology:** - NumPy\
-- Pandas\
-- scikit-learn (Linear Regression)
-
-------------------------------------------------------------------------
-
-## 5. Core Functional Workflow
-
-    1. User logs into dashboard
-    2. User adds product & competitor URLs
-    3. System periodically scrapes competitor prices
-    4. Price data is stored as historical logs
-    5. AI engine analyzes historical data
-    6. System computes:
-       - Trend direction
-       - Volatility score
-       - Forecasted price
-    7. Repricing engine generates recommendation
-    8. Dashboard displays analytics and suggested price
-
-------------------------------------------------------------------------
-
-## 6. Key Intelligent Features
-
-### 1. Trend Detection
-
-Uses linear regression to determine whether competitor prices are
-increasing or decreasing.
-
-### 2. Volatility Index
-
-Measures how aggressively competitor prices fluctuate.
-
-### 3. Price Forecasting
-
-Predicts short-term competitor pricing direction.
-
-### 4. Smart Repricing Suggestion
-
-Generates data-driven pricing recommendations instead of simple
-undercutting.
-
-------------------------------------------------------------------------
-
-## 7. Technology Stack
-
-### Backend
-
--   Python\
--   FastAPI\
--   SQLAlchemy\
--   APScheduler
-
-### Database
-
--   PostgreSQL
-
-### Machine Learning
-
--   NumPy\
--   Pandas\
--   scikit-learn
-
-### Frontend
-
--   React (Vite)\
--   Chart.js
-
-### Deployment
-
--   Docker\
--   Cloud Hosting (Render / Railway / AWS)
-
-------------------------------------------------------------------------
-
-## 8. Development Plan (1 Month)
-
-### Phase 1 -- Foundation (Week 1)
-
--   Backend setup\
--   Database schema\
--   Authentication system\
--   Product & competitor management APIs
-
-### Phase 2 -- Data Collection (Week 2)
-
--   Scraper implementation\
--   Historical logging\
--   Scheduler automation
-
-### Phase 3 -- AI Layer (Week 3)
-
--   Trend detection\
--   Volatility scoring\
--   Forecasting model\
--   Repricing recommendation logic
-
-### Phase 4 -- Frontend & Deployment (Week 4)
-
--   Dashboard UI\
--   Data visualization\
--   Backend integration\
--   Dockerization\
--   Deployment
-
-------------------------------------------------------------------------
-
-## 9. Expected Outcome
-
-At completion, the system will be:
-
--   Multi-user\
--   Fully functional\
--   AI-assisted\
--   Deployed online\
--   Demonstrable with live data\
--   Architected for scalability
-
-------------------------------------------------------------------------
-
-## 10. Industry Relevance
-
-This project demonstrates:
-
--   Full-stack development\
--   Data engineering\
--   Time-series analytics\
--   Predictive modeling\
--   Decision-support system design\
--   SaaS architecture principles
-
-PriceSense AI combines engineering and artificial intelligence in a
-balanced, practical, and industry-relevant solution.
+# PriceSense AI 🧠💰
+
+> Intelligent Competitive Pricing System for E-Commerce
+
+---
+
+## Overview
+
+PriceSense AI helps sellers automatically monitor competitor prices, detect trends, forecast price movements, and receive AI-driven repricing recommendations.
+
+---
+
+## Tech Stack
+
+| Layer       | Technology                          |
+|-------------|-------------------------------------|
+| Backend     | Python 3.11, FastAPI                |
+| Database    | PostgreSQL 15, SQLAlchemy 2.0       |
+| Auth        | JWT (python-jose), bcrypt           |
+| Scraping    | httpx, BeautifulSoup (Week 2)       |
+| Scheduler   | APScheduler (Week 2)                |
+| ML Engine   | scikit-learn, pandas, numpy (Week 3)|
+| Frontend    | React + Vite + Tailwind (Week 4)    |
+| DevOps      | Docker, docker-compose              |
+
+---
+
+## Getting Started
+
+### Prerequisites
+- Docker Desktop installed and running
+- Git
+
+### 1. Clone the repository
+```bash
+git clone <your-repo-url>
+cd pricesense
+```
+
+### 2. Set up environment variables
+```bash
+cp .env.example .env
+# Edit .env and set secure values for:
+# - POSTGRES_PASSWORD
+# - SECRET_KEY (use a long random string)
+```
+
+### 3. Start the application
+```bash
+docker-compose up --build
+```
+
+### 4. Verify it's running
+- API Docs: http://localhost:8000/docs
+- Health check: http://localhost:8000/health
+- ReDoc: http://localhost:8000/redoc
+
+---
+
+## API Endpoints (Phase 1)
+
+### Authentication
+| Method | Endpoint                  | Description        |
+|--------|---------------------------|--------------------|
+| POST   | /api/v1/auth/register     | Register new user  |
+| POST   | /api/v1/auth/login        | Login (get token)  |
+| GET    | /api/v1/auth/me           | Get current user   |
+
+### Products
+| Method | Endpoint                      | Description        |
+|--------|-------------------------------|--------------------|
+| POST   | /api/v1/products/             | Create product     |
+| GET    | /api/v1/products/             | List my products   |
+| GET    | /api/v1/products/{id}         | Get product        |
+| PATCH  | /api/v1/products/{id}         | Update product     |
+| DELETE | /api/v1/products/{id}         | Delete product     |
+
+### Competitors
+| Method | Endpoint                                    | Description               |
+|--------|---------------------------------------------|---------------------------|
+| POST   | /api/v1/competitors/                        | Add competitor URL        |
+| GET    | /api/v1/competitors/product/{product_id}    | List competitors          |
+| GET    | /api/v1/competitors/{id}                    | Get competitor            |
+| PATCH  | /api/v1/competitors/{id}                    | Update competitor         |
+| DELETE | /api/v1/competitors/{id}                    | Remove competitor         |
+
+### Price Logs
+| Method | Endpoint                                         | Description            |
+|--------|--------------------------------------------------|------------------------|
+| GET    | /api/v1/price-logs/competitor/{competitor_id}    | Get price history      |
+
+---
+
+## Project Structure
+
+```
+pricesense/
+├── docker-compose.yml
+├── .env.example
+├── .gitignore
+└── backend/
+    ├── Dockerfile
+    ├── requirements.txt
+    └── app/
+        ├── main.py              # FastAPI app entry point
+        ├── api/
+        │   ├── router.py        # Route aggregator
+        │   └── endpoints/
+        │       ├── auth.py
+        │       ├── products.py
+        │       ├── competitors.py
+        │       └── price_logs.py
+        ├── core/
+        │   ├── config.py        # Settings (env vars)
+        │   └── security.py      # JWT + password hashing
+        ├── db/
+        │   ├── session.py       # SQLAlchemy engine + session
+        │   └── init_db.py       # Table creation on startup
+        ├── models/              # SQLAlchemy ORM models
+        │   ├── user.py
+        │   ├── product.py
+        │   ├── competitor.py
+        │   └── price_log.py
+        ├── schemas/             # Pydantic request/response schemas
+        │   ├── user.py
+        │   ├── product.py
+        │   ├── competitor.py
+        │   └── price_log.py
+        └── services/
+            └── auth.py          # Auth dependencies
+```
+
+---
+
+## Development Plan
+
+- [x] **Week 1** — Backend, DB schema, Auth, Product/Competitor APIs
+- [ ] **Week 2** — Scraping engine + APScheduler automation
+- [ ] **Week 3** — AI engine: trend detection, volatility, forecasting
+- [ ] **Week 4** — React frontend, charts, deployment
+
+---
+
+## Security Notes
+
+- Never commit `.env` — it is gitignored
+- Rotate `SECRET_KEY` before production deployment
+- CORS is set to `*` in development — restrict in production
+- All routes are user-scoped (users only see their own data)
