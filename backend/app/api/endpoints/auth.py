@@ -8,7 +8,7 @@ from app.models.user import User
 from app.schemas.user import UserCreate, UserRead, Token
 from app.services.auth import get_current_user
 
-router = APIRouter(prefix="/auth", tags=["Authentication"])
+router = APIRouter(tags=["Authentication"])
 
 
 @router.post("/register", response_model=UserRead, status_code=status.HTTP_201_CREATED)

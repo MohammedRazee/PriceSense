@@ -1,42 +1,35 @@
 from contextlib import asynccontextmanager
-
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.router import api_router
-from app.core.config import settings
 from app.db.init_db import init_db
+from app.api.router import api_router
+from app.scheduler import start_scheduler, stop_scheduler
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: initialize database tables
+    # Startup
     init_db()
+    start_scheduler()
     yield
-    # Shutdown: cleanup if needed
+    # Shutdown
+    stop_scheduler()
 
 
 app = FastAPI(
     title="PriceSense AI",
-    description="Intelligent Competitive Pricing System",
-    version="1.0.0",
-    docs_url="/docs",
-    redoc_url="/redoc",
+    version="0.2.0",
+    description="Competitive pricing intelligence for e-commerce sellers",
     lifespan=lifespan,
 )
 
-# CORS — tighten origins in production
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"] if settings.ENVIRONMENT == "development" else [],
+    allow_origins=["*"],   # Tighten this in production
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-app.include_router(api_router)
-
-
-@app.get("/health", tags=["Health"])
-def health_check():
-    return {"status": "ok", "environment": settings.ENVIRONMENT}
+app.include_router(api_router, prefix="/api/v1")

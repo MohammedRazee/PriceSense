@@ -8,7 +8,7 @@ from app.models.competitor import Competitor
 from app.schemas.competitor import CompetitorCreate, CompetitorRead, CompetitorUpdate
 from app.services.auth import get_current_user
 
-router = APIRouter(prefix="/competitors", tags=["Competitors"])
+router = APIRouter(tags=["Competitors"])
 
 
 def _get_product_or_403(product_id: int, user_id: int, db: Session) -> Product:
@@ -33,6 +33,9 @@ def create_competitor(
         name=payload.name,
         url=str(payload.url),
         product_id=payload.product_id,
+        css_selector=payload.css_selector,
+        site_key=payload.site_key,
+        is_active=payload.is_active,
     )
     db.add(competitor)
     db.commit()

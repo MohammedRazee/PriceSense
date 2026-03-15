@@ -1,10 +1,10 @@
 from fastapi import APIRouter
+from app.api.endpoints import auth, products, competitors, price_logs, scraper
 
-from app.api.endpoints import auth, products, competitors, price_logs
+api_router = APIRouter()
 
-api_router = APIRouter(prefix="/api/v1")
-
-api_router.include_router(auth.router)
-api_router.include_router(products.router)
-api_router.include_router(competitors.router)
-api_router.include_router(price_logs.router)
+api_router.include_router(auth.router,        prefix="/auth")
+api_router.include_router(products.router,    prefix="/products",    tags=["Products"])
+api_router.include_router(competitors.router, prefix="/competitors", tags=["Competitors"])
+api_router.include_router(price_logs.router,  prefix="/price-logs",  tags=["Price Logs"])
+api_router.include_router(scraper.router,     prefix="",             tags=["Scraper"])

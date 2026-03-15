@@ -6,22 +6,29 @@ class Settings(BaseSettings):
     # Database
     DATABASE_URL: str
 
-    # JWT
+    # Auth
     SECRET_KEY: str
-    ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
+    ALGORITHM: str = "HS256"
 
-    # Environment
+    # App
     ENVIRONMENT: str = "development"
+
+    # Scraper
+    SCRAPE_INTERVAL_MINUTES: int  # Required — no default. Must be set in .env
+    SCRAPE_REQUEST_TIMEOUT: int = 15  # seconds per HTTP request
+    SCRAPE_USER_AGENT: str = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    )
 
     class Config:
         env_file = ".env"
-        case_sensitive = True
 
 
 @lru_cache()
 def get_settings() -> Settings:
     return Settings()
-
 
 settings = get_settings()

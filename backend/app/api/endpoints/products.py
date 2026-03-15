@@ -7,7 +7,7 @@ from app.models.product import Product
 from app.schemas.product import ProductCreate, ProductRead, ProductUpdate
 from app.services.auth import get_current_user
 
-router = APIRouter(prefix="/products", tags=["Products"])
+router = APIRouter(tags=["Products"])
 
 
 @router.post("/", response_model=ProductRead, status_code=status.HTTP_201_CREATED)
