@@ -22,6 +22,7 @@ app = FastAPI(
     version="0.2.0",
     description="Competitive pricing intelligence for e-commerce sellers",
     lifespan=lifespan,
+    redirect_slashes=False,
 )
 
 app.add_middleware(
