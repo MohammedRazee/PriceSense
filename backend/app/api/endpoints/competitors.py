@@ -7,6 +7,7 @@ from app.models.product import Product
 from app.models.competitor import Competitor
 from app.schemas.competitor import CompetitorCreate, CompetitorRead, CompetitorUpdate
 from app.services.auth import get_current_user
+from app.services.scraper import discover_selector, ScrapeError
 
 router = APIRouter(tags=["Competitors"])
 
@@ -22,19 +23,30 @@ def _get_product_or_403(product_id: int, user_id: int, db: Session) -> Product:
 
 
 @router.post("/", response_model=CompetitorRead, status_code=status.HTTP_201_CREATED)
-def create_competitor(
+async def create_competitor(
     payload: CompetitorCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     _get_product_or_403(payload.product_id, current_user.id, db)
 
+    # If a price_hint is provided and site is custom, auto-discover the selector
+    css_selector = payload.css_selector
+    if payload.price_hint and payload.site_key == "custom":
+        try:
+            css_selector = await discover_selector(str(payload.url), payload.price_hint)
+        except ScrapeError as e:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Could not discover price selector: {e}",
+            )
+
     competitor = Competitor(
         name=payload.name,
         url=str(payload.url),
         product_id=payload.product_id,
-        css_selector=payload.css_selector,
-        site_key=payload.site_key,
+        css_selector=css_selector,
+        site_key=payload.site_key if payload.site_key != "custom" else None,
         is_active=payload.is_active,
     )
     db.add(competitor)

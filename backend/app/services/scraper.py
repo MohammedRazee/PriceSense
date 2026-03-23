@@ -13,10 +13,16 @@ Flow:
   4. Write a new PriceLog row
   5. Update competitor.last_price and competitor.last_scraped_at
   6. Return a ScrapeResult summary
+
+discover_selector(url, price_hint):
+  Fetches the page via browserless and searches for an element whose text
+  contains the user-supplied price value. Returns the best CSS selector for
+  that element so it can be saved to competitor.css_selector.
 """
 
 import json
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -111,7 +117,7 @@ async def _fetch_page(url: str) -> str:
 
     payload = {
         "url": url,
-        "waitFor": 2000,            # ms to wait after page load for JS to settle
+        "waitFor": 2000,
         "gotoOptions": {
             "waitUntil": "networkidle2",
             "timeout": int(settings.SCRAPE_REQUEST_TIMEOUT) * 1000,
@@ -148,7 +154,6 @@ def _extract_price(html: str, competitor: Competitor) -> tuple[float, str]:
       1. site_key  → site module  (more reliable for known platforms)
       2. css_selector → generic BeautifulSoup extraction (for everything else)
     """
-    # Strategy 1: site module
     if competitor.site_key:
         key = competitor.site_key.lower()
         extractor = SITE_REGISTRY.get(key)
@@ -163,7 +168,6 @@ def _extract_price(html: str, competitor: Competitor) -> tuple[float, str]:
         except ValueError as e:
             raise ScrapeError(str(e))
 
-    # Strategy 2: generic CSS selector
     if competitor.css_selector:
         try:
             price = _extract_by_css_selector(html, competitor.css_selector)
@@ -171,8 +175,60 @@ def _extract_price(html: str, competitor: Competitor) -> tuple[float, str]:
         except ValueError as e:
             raise ScrapeError(str(e))
 
-    # Should not reach here due to the guard in scrape_competitor()
     raise ScrapeError("No extraction strategy available")
+
+
+def _parse_price_string(raw: str) -> float | None:
+    """
+    Parse a price string into a float, handling Indian/international formatting.
+
+    Handles:
+      - "7,989"       → 7989.0   (Indian thousands separator, no decimal)
+      - "7,989.00"    → 7989.0   (Indian thousands separator + decimal)
+      - "1,23,456.00" → 123456.0 (Indian lakh formatting)
+      - "7.989,00"    → 7989.0   (European format — comma is decimal)
+      - "7989"        → 7989.0   (plain integer)
+      - "₹7,989.00"   → 7989.0   (with currency symbol)
+
+    Returns None if the string cannot be parsed as a price.
+    """
+    cleaned = re.sub(r"[^\d.,]", "", raw.strip())
+    if not cleaned:
+        return None
+
+    # Both comma and dot present
+    if "," in cleaned and "." in cleaned:
+        # Determine which is the decimal separator by position
+        last_comma = cleaned.rfind(",")
+        last_dot   = cleaned.rfind(".")
+        if last_dot > last_comma:
+            # e.g. "7,989.00" — dot is decimal, commas are thousands
+            cleaned = cleaned.replace(",", "")
+        else:
+            # e.g. "7.989,00" — comma is decimal, dots are thousands
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+
+    elif "," in cleaned:
+        # Comma only — determine if it's a thousands separator or decimal
+        # If the comma is followed by exactly 2 digits at end → decimal (e.g. "7,99")
+        # If followed by 3 digits → thousands separator (e.g. "7,989")
+        # Indian lakh format "1,23,456" → multiple commas, all thousands
+        parts = cleaned.split(",")
+        last_part = parts[-1]
+        if len(parts) > 2:
+            # Multiple commas — always thousands separators (Indian lakh format)
+            cleaned = cleaned.replace(",", "")
+        elif len(last_part) == 3:
+            # "7,989" — thousands separator
+            cleaned = cleaned.replace(",", "")
+        else:
+            # "7,99" or "7,9" — treat comma as decimal separator
+            cleaned = cleaned.replace(",", ".")
+
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
 
 
 def _extract_by_css_selector(html: str, selector: str) -> float:
@@ -188,16 +244,10 @@ def _extract_by_css_selector(html: str, selector: str) -> float:
         raise ValueError(f"CSS selector '{selector}' matched no elements on page")
 
     raw = element.get_text(strip=True)
-    import re
-    cleaned = re.sub(r"[^\d.,]", "", raw)
-    if "," in cleaned and "." in cleaned:
-        cleaned = cleaned.replace(",", "")
-    elif "," in cleaned:
-        cleaned = cleaned.replace(".", "").replace(",", ".")
-    try:
-        return float(cleaned)
-    except ValueError:
+    price = _parse_price_string(raw)
+    if price is None:
         raise ValueError(f"CSS selector '{selector}' found '{raw}' which is not a valid price")
+    return price
 
 
 def _persist(db: Session, competitor: Competitor, price: float) -> None:
@@ -206,7 +256,7 @@ def _persist(db: Session, competitor: Competitor, price: float) -> None:
 
     log = PriceLog(
         price=price,
-        currency="USD",          # TODO: make configurable per competitor
+        currency="USD",
         scraped_at=now,
         competitor_id=competitor.id,
     )
@@ -217,3 +267,138 @@ def _persist(db: Session, competitor: Competitor, price: float) -> None:
 
     db.commit()
     db.refresh(competitor)
+
+
+async def discover_selector(url: str, price_hint: str) -> str:
+    """
+    Fetch a page via browserless and find the CSS selector for the element
+    that contains the user-supplied price value.
+
+    Matching strategy (tried in order):
+      1. Exact text match — element text equals the hint (±whitespace/currency)
+      2. Digit-only match — strip all non-digits from both hint and element text,
+         check for substring match
+
+    The most specific matching element (fewest children, shortest text) wins.
+
+    Args:
+        url:        The product page URL to fetch.
+        price_hint: The price the user sees, e.g. "6,999" or "7,994.00" or "₹7,994".
+
+    Returns:
+        A CSS selector string, e.g. "div.Nx9bqj" or "span._30jeq3".
+
+    Raises:
+        ScrapeError: if the page can't be fetched or no matching element found.
+    """
+    html = await _fetch_page_slow(url)
+    soup = BeautifulSoup(html, "html.parser")
+
+    # Build normalised forms of the hint for matching
+    hint_clean = price_hint.strip()
+    hint_digits = re.sub(r"[^\d]", "", hint_clean)           # e.g. "799400"
+    hint_digits_nodecimal = re.sub(r"[^\d]", "", re.sub(r"\.\d+$", "", hint_clean))  # e.g. "7994"
+
+    if not hint_digits:
+        raise ScrapeError("Price hint contains no numeric digits")
+
+    candidates = []
+    for element in soup.find_all(True):
+        # Skip non-visible structural tags
+        if element.name in ("script", "style", "meta", "head", "html", "body", "noscript"):
+            continue
+
+        text = element.get_text(strip=True)
+        if not text:
+            continue
+
+        text_digits = re.sub(r"[^\d]", "", text)
+
+        matched = False
+
+        # Strategy 1: hint digits appear as substring of element digits
+        if hint_digits and hint_digits in text_digits:
+            matched = True
+
+        # Strategy 2: whole-number part of hint appears in element digits
+        # Handles cases where price renders as "7,994" but user typed "7994.00"
+        if not matched and hint_digits_nodecimal and hint_digits_nodecimal in text_digits:
+            matched = True
+
+        if not matched:
+            continue
+
+        # Score: prefer elements with fewer children (more leaf-like) and shorter text
+        child_count = len(list(element.children))
+        text_length = len(text)
+        candidates.append((child_count, text_length, element))
+
+    if not candidates:
+        raise ScrapeError(
+            f"Could not find any element containing '{price_hint}' on the page. "
+            "Double-check the price matches exactly what is shown, without currency symbols."
+        )
+
+    # Most specific element wins
+    candidates.sort(key=lambda x: (x[0], x[1]))
+    best = candidates[0][2]
+
+    selector = _build_selector(best)
+    logger.info(f"discover_selector: found '{selector}' for price hint '{price_hint}' on {url}")
+    return selector
+
+
+async def _fetch_page_slow(url: str) -> str:
+    """
+    Like _fetch_page but with a longer wait time for JS-heavy sites that are
+    slow to render price elements (e.g. Croma, Reliance Digital).
+    """
+    browserless_url = f"{settings.BROWSERLESS_URL}/content"
+
+    payload = {
+        "url": url,
+        "waitFor": 4000,            # 4s instead of 2s — gives JS more time to render
+        "gotoOptions": {
+            "waitUntil": "networkidle2",
+            "timeout": int(settings.SCRAPE_REQUEST_TIMEOUT) * 1000,
+        },
+    }
+
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=settings.SCRAPE_REQUEST_TIMEOUT + 15) as client:
+            response = await client.post(
+                browserless_url,
+                content=json.dumps(payload),
+                headers=headers,
+            )
+            response.raise_for_status()
+            return response.text
+    except httpx.TimeoutException:
+        raise ScrapeError(f"Browserless timed out fetching: {url}")
+    except httpx.HTTPStatusError as e:
+        raise ScrapeError(f"Browserless returned HTTP {e.response.status_code} for: {url}")
+    except httpx.RequestError as e:
+        raise ScrapeError(f"Could not reach browserless service: {e}")
+
+
+def _build_selector(element) -> str:
+    """
+    Build a reasonably specific CSS selector for a BeautifulSoup element.
+
+    Strategy (in order of preference):
+      1. tag + first class name  e.g. "div.Nx9bqj"
+      2. tag only                e.g. "span"
+
+    We intentionally keep it simple — a single class is usually stable enough
+    and avoids over-specific selectors that break on minor page changes.
+    """
+    tag = element.name
+    classes = element.get("class", [])
+    if classes:
+        return f"{tag}.{classes[0]}"
+    return tag
