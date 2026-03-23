@@ -22,6 +22,7 @@ class Settings(BaseSettings):
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Safari/537.36"
     )
+    BROWSERLESS_URL: str = "http://browserless:3000"
 
     class Config:
         env_file = ".env"

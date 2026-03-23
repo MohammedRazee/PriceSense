@@ -4,8 +4,8 @@ Core scraping service.
 Entrypoint: scrape_competitor(competitor_id, db)
 
 Flow:
-  1. Load the competitor record (raises 404 if not found or inactive)
-  2. Fetch the page HTML via httpx
+  1. Load the competitor record (raises ScrapeError if not found or inactive)
+  2. Fetch the fully-rendered page HTML via browserless (headless Chrome)
   3. Route to the right extraction strategy:
        - If competitor.site_key is set → use the matching site module
        - Else if competitor.css_selector is set → use generic CSS extraction
@@ -15,6 +15,7 @@ Flow:
   6. Return a ScrapeResult summary
 """
 
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -98,27 +99,45 @@ async def scrape_competitor(competitor_id: int, db: Session) -> ScrapeResult:
 
 async def _fetch_page(url: str) -> str:
     """
-    Fetch the page at url and return the response body as a string.
+    Fetch a fully JS-rendered page via the browserless headless Chrome service.
 
-    Uses a realistic browser User-Agent to reduce bot detection.
-    Raises ScrapeError on HTTP errors or network timeouts.
+    Sends a /content request to browserless, which loads the page in a real
+    Chromium instance, waits for the network to settle, and returns the final
+    rendered HTML. This handles React, Next.js, and any other JS-rendered sites.
+
+    Raises ScrapeError on timeout, HTTP errors, or network failures.
     """
-    headers = {
-        "User-Agent": settings.SCRAPE_USER_AGENT,
-        "Accept-Language": "en-US,en;q=0.9",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    browserless_url = f"{settings.BROWSERLESS_URL}/content"
+
+    payload = {
+        "url": url,
+        "waitFor": 2000,            # ms to wait after page load for JS to settle
+        "gotoOptions": {
+            "waitUntil": "networkidle2",
+            "timeout": int(settings.SCRAPE_REQUEST_TIMEOUT) * 1000,
+        },
     }
+
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+    }
+
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=settings.SCRAPE_REQUEST_TIMEOUT) as client:
-            response = await client.get(url, headers=headers)
+        async with httpx.AsyncClient(timeout=settings.SCRAPE_REQUEST_TIMEOUT + 10) as client:
+            response = await client.post(
+                browserless_url,
+                content=json.dumps(payload),
+                headers=headers,
+            )
             response.raise_for_status()
             return response.text
     except httpx.TimeoutException:
-        raise ScrapeError(f"Request timed out after {settings.SCRAPE_REQUEST_TIMEOUT}s: {url}")
+        raise ScrapeError(f"Browserless timed out fetching: {url}")
     except httpx.HTTPStatusError as e:
-        raise ScrapeError(f"HTTP {e.response.status_code} fetching {url}")
+        raise ScrapeError(f"Browserless returned HTTP {e.response.status_code} for: {url}")
     except httpx.RequestError as e:
-        raise ScrapeError(f"Network error fetching {url}: {e}")
+        raise ScrapeError(f"Could not reach browserless service: {e}")
 
 
 def _extract_price(html: str, competitor: Competitor) -> tuple[float, str]:
@@ -187,7 +206,7 @@ def _persist(db: Session, competitor: Competitor, price: float) -> None:
 
     log = PriceLog(
         price=price,
-        currency="USD",          # TODO: make configurable per competitor in Phase 3
+        currency="USD",          # TODO: make configurable per competitor
         scraped_at=now,
         competitor_id=competitor.id,
     )
