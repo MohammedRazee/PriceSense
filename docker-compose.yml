@@ -18,18 +18,6 @@ services:
       timeout: 5s
       retries: 5
 
-  browserless:
-    image: browserless/chrome:latest
-    container_name: pricesense_browserless
-    restart: unless-stopped
-    environment:
-      - MAX_CONCURRENT_SESSIONS=5
-      - MAX_QUEUE_LENGTH=10
-      - TIMEOUT=30000
-      - KEEP_ALIVE=true
-    ports:
-      - "3000:3000"
-
   api:
     build: ./backend
     container_name: pricesense_api
@@ -37,8 +25,6 @@ services:
     depends_on:
       db:
         condition: service_healthy
-      browserless:
-        condition: service_started
     ports:
       - "8000:8000"
     environment:
@@ -52,7 +38,6 @@ services:
       SCRAPE_INTERVAL_MINUTES: ${SCRAPE_INTERVAL_MINUTES}
       SCRAPE_REQUEST_TIMEOUT: ${SCRAPE_REQUEST_TIMEOUT:-30}
       SCRAPE_USER_AGENT: ${SCRAPE_USER_AGENT:-}
-      BROWSERLESS_URL: ${BROWSERLESS_URL:-http://browserless:3000}
 
   frontend:
     build: ./frontend

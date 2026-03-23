@@ -16,13 +16,12 @@ class Settings(BaseSettings):
 
     # Scraper
     SCRAPE_INTERVAL_MINUTES: int  # Required — no default. Must be set in .env
-    SCRAPE_REQUEST_TIMEOUT: int = 15  # seconds per HTTP request
+    SCRAPE_REQUEST_TIMEOUT: int = 30  # seconds per page load
     SCRAPE_USER_AGENT: str = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
+        "Chrome/123.0.0.0 Safari/537.36"
     )
-    BROWSERLESS_URL: str = "http://browserless:3000"
 
     class Config:
         env_file = ".env"

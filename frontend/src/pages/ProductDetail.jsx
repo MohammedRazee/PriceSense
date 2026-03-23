@@ -191,7 +191,7 @@ function AddCompetitorModal({ productId, onClose, onCreated }) {
         {discovering && (
           <div className="flex items-center gap-2 text-sm text-indigo-600 bg-indigo-50 border border-indigo-100 rounded-xl px-3 py-2">
             <Spinner size="sm" />
-            <span>Locating price element on page… this may take a few seconds.</span>
+            <span>Locating price element on page… this may take a minute.</span>
           </div>
         )}
 

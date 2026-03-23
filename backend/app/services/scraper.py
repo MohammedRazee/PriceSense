@@ -5,7 +5,7 @@ Entrypoint: scrape_competitor(competitor_id, db)
 
 Flow:
   1. Load the competitor record (raises ScrapeError if not found or inactive)
-  2. Fetch the fully-rendered page HTML via browserless (headless Chrome)
+  2. Fetch the fully JS-rendered page HTML via Playwright (headless Chromium)
   3. Route to the right extraction strategy:
        - If competitor.site_key is set → use the matching site module
        - Else if competitor.css_selector is set → use generic CSS extraction
@@ -15,12 +15,11 @@ Flow:
   6. Return a ScrapeResult summary
 
 discover_selector(url, price_hint):
-  Fetches the page via browserless and searches for an element whose text
+  Fetches the page via Playwright and searches for an element whose text
   contains the user-supplied price value. Returns the best CSS selector for
   that element so it can be saved to competitor.css_selector.
 """
 
-import json
 import logging
 import re
 from dataclasses import dataclass
@@ -28,6 +27,7 @@ from datetime import datetime, timezone
 
 import httpx
 from bs4 import BeautifulSoup
+from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeout
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -83,7 +83,13 @@ async def scrape_competitor(competitor_id: int, db: Session) -> ScrapeResult:
 
     logger.info(f"Scraping competitor {competitor_id} ({competitor.name}) — {competitor.url}")
 
-    html = await _fetch_page(competitor.url)
+    # Route to the right fetch strategy:
+    # site_key → httpx (faster, works for known platforms like Amazon)
+    # css_selector → Playwright (needed for JS-rendered custom sites)
+    if competitor.site_key:
+        html = await _fetch_page_httpx(competitor.url)
+    else:
+        html = await _fetch_page(competitor.url)
     price, strategy = _extract_price(html, competitor)
 
     _persist(db, competitor, price)
@@ -103,47 +109,141 @@ async def scrape_competitor(competitor_id: int, db: Session) -> ScrapeResult:
     return result
 
 
-async def _fetch_page(url: str) -> str:
+async def _fetch_page_httpx(url: str) -> str:
     """
-    Fetch a fully JS-rendered page via the browserless headless Chrome service.
+    Fetch a page using httpx — fast and lightweight.
+    Used for known site modules (Amazon etc.) that don't need JS rendering
+    and are not blocked by simple HTTP requests.
 
-    Sends a /content request to browserless, which loads the page in a real
-    Chromium instance, waits for the network to settle, and returns the final
-    rendered HTML. This handles React, Next.js, and any other JS-rendered sites.
-
-    Raises ScrapeError on timeout, HTTP errors, or network failures.
+    Raises ScrapeError on HTTP errors or network failures.
     """
-    browserless_url = f"{settings.BROWSERLESS_URL}/content"
-
-    payload = {
-        "url": url,
-        "waitFor": 2000,
-        "gotoOptions": {
-            "waitUntil": "networkidle2",
-            "timeout": int(settings.SCRAPE_REQUEST_TIMEOUT) * 1000,
-        },
-    }
-
     headers = {
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+        "User-Agent": settings.SCRAPE_USER_AGENT,
+        "Accept-Language": "en-IN,en;q=0.9",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Connection": "keep-alive",
+        "Upgrade-Insecure-Requests": "1",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
+        "Cache-Control": "max-age=0",
     }
-
     try:
-        async with httpx.AsyncClient(timeout=settings.SCRAPE_REQUEST_TIMEOUT + 10) as client:
-            response = await client.post(
-                browserless_url,
-                content=json.dumps(payload),
-                headers=headers,
-            )
+        async with httpx.AsyncClient(follow_redirects=True, timeout=settings.SCRAPE_REQUEST_TIMEOUT) as client:
+            response = await client.get(url, headers=headers)
             response.raise_for_status()
             return response.text
     except httpx.TimeoutException:
-        raise ScrapeError(f"Browserless timed out fetching: {url}")
+        raise ScrapeError(f"Request timed out after {settings.SCRAPE_REQUEST_TIMEOUT}s: {url}")
     except httpx.HTTPStatusError as e:
-        raise ScrapeError(f"Browserless returned HTTP {e.response.status_code} for: {url}")
+        raise ScrapeError(f"HTTP {e.response.status_code} fetching {url}")
     except httpx.RequestError as e:
-        raise ScrapeError(f"Could not reach browserless service: {e}")
+        raise ScrapeError(f"Network error fetching {url}: {e}")
+
+
+async def _fetch_page(url: str, wait_ms: int = 2000) -> str:
+    """
+    Fetch a fully JS-rendered page using Playwright's headless Chromium.
+
+    Tries with HTTP/2 enabled first (required by Amazon and most sites).
+    If the page returns an HTTP/2 protocol error, retries with HTTP/2 disabled
+    (required by some sites like Nykaa).
+
+    Args:
+        url:     The page URL to fetch.
+        wait_ms: Extra milliseconds to wait after networkidle (default 2000).
+
+    Raises:
+        ScrapeError on navigation timeout, network errors, or browser failures.
+    """
+    # Try HTTP/2 first, fall back to HTTP/1.1 if needed
+    for disable_http2 in (False, True):
+        result = await _fetch_page_attempt(url, wait_ms=wait_ms, disable_http2=disable_http2)
+        if result is not None:
+            return result
+        if disable_http2:
+            # Both attempts failed
+            break
+        logger.info(f"HTTP/2 attempt failed for {url}, retrying with HTTP/2 disabled")
+
+    raise ScrapeError(f"Failed to fetch page after HTTP/2 and HTTP/1.1 attempts: {url}")
+
+
+async def _fetch_page_attempt(url: str, wait_ms: int, disable_http2: bool) -> str | None:
+    """
+    Single fetch attempt. Returns HTML string on success, None on HTTP/2 error
+    (so caller can retry), raises ScrapeError on other failures.
+    """
+    timeout_ms = int(settings.SCRAPE_REQUEST_TIMEOUT) * 1000
+
+    base_args = [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-blink-features=AutomationControlled",
+        "--disable-infobars",
+        "--window-size=1920,1080",
+    ]
+    if disable_http2:
+        base_args.append("--disable-http2")
+
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True, args=base_args)
+            context = await browser.new_context(
+                viewport={"width": 1920, "height": 1080},
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/123.0.0.0 Safari/537.36"
+                ),
+                locale="en-IN",
+                timezone_id="Asia/Kolkata",
+                extra_http_headers={
+                    "Accept-Language": "en-IN,en;q=0.9",
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                },
+            )
+            page = await context.new_page()
+
+            # Block unnecessary resources to speed up load
+            await page.route(
+                "**/*",
+                lambda route: route.abort()
+                if route.request.resource_type in ("image", "media", "font")
+                else route.continue_(),
+            )
+
+            try:
+                # Try networkidle with a shorter timeout (15s max)
+                # Many sites never reach networkidle due to long-polling
+                networkidle_timeout = min(timeout_ms, 15000)
+                await page.goto(url, wait_until="networkidle", timeout=networkidle_timeout)
+            except PlaywrightTimeout:
+                # Fall back to domcontentloaded — page DOM is ready even if
+                # network activity has not fully settled
+                await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+
+            await page.wait_for_timeout(wait_ms)
+            html = await page.content()
+            await browser.close()
+
+            # Detect HTTP/2 error pages (very short HTML with error text)
+            if len(html) < 2000 and "ERR_HTTP2" in html:
+                return None
+
+            return html
+
+    except PlaywrightTimeout:
+        raise ScrapeError(f"Page load timed out after {settings.SCRAPE_REQUEST_TIMEOUT}s: {url}")
+    except Exception as e:
+        error_str = str(e)
+        if "ERR_HTTP2" in error_str:
+            return None  # Signal caller to retry with HTTP/2 disabled
+        raise ScrapeError(f"Browser error fetching {url}: {e}")
 
 
 def _extract_price(html: str, competitor: Competitor) -> tuple[float, str]:
@@ -196,11 +296,9 @@ def _parse_price_string(raw: str) -> float | None:
     if not cleaned:
         return None
 
-    # Both comma and dot present
     if "," in cleaned and "." in cleaned:
-        # Determine which is the decimal separator by position
         last_comma = cleaned.rfind(",")
-        last_dot   = cleaned.rfind(".")
+        last_dot = cleaned.rfind(".")
         if last_dot > last_comma:
             # e.g. "7,989.00" — dot is decimal, commas are thousands
             cleaned = cleaned.replace(",", "")
@@ -209,20 +307,16 @@ def _parse_price_string(raw: str) -> float | None:
             cleaned = cleaned.replace(".", "").replace(",", ".")
 
     elif "," in cleaned:
-        # Comma only — determine if it's a thousands separator or decimal
-        # If the comma is followed by exactly 2 digits at end → decimal (e.g. "7,99")
-        # If followed by 3 digits → thousands separator (e.g. "7,989")
-        # Indian lakh format "1,23,456" → multiple commas, all thousands
         parts = cleaned.split(",")
         last_part = parts[-1]
         if len(parts) > 2:
-            # Multiple commas — always thousands separators (Indian lakh format)
+            # Multiple commas — Indian lakh format e.g. "1,23,456"
             cleaned = cleaned.replace(",", "")
         elif len(last_part) == 3:
             # "7,989" — thousands separator
             cleaned = cleaned.replace(",", "")
         else:
-            # "7,99" or "7,9" — treat comma as decimal separator
+            # "7,99" — decimal separator (European)
             cleaned = cleaned.replace(",", ".")
 
     try:
@@ -256,7 +350,7 @@ def _persist(db: Session, competitor: Competitor, price: float) -> None:
 
     log = PriceLog(
         price=price,
-        currency="USD",
+        currency="INR",
         scraped_at=now,
         competitor_id=competitor.id,
     )
@@ -271,19 +365,14 @@ def _persist(db: Session, competitor: Competitor, price: float) -> None:
 
 async def discover_selector(url: str, price_hint: str) -> str:
     """
-    Fetch a page via browserless and find the CSS selector for the element
+    Fetch a page via Playwright and find the CSS selector for the element
     that contains the user-supplied price value.
 
-    Matching strategy (tried in order):
-      1. Exact text match — element text equals the hint (±whitespace/currency)
-      2. Digit-only match — strip all non-digits from both hint and element text,
-         check for substring match
-
-    The most specific matching element (fewest children, shortest text) wins.
+    Uses a longer wait (4s) to give JS-heavy sites time to render prices.
 
     Args:
         url:        The product page URL to fetch.
-        price_hint: The price the user sees, e.g. "6,999" or "7,994.00" or "₹7,994".
+        price_hint: The price the user sees, e.g. "6,999" or "7,994.00".
 
     Returns:
         A CSS selector string, e.g. "div.Nx9bqj" or "span._30jeq3".
@@ -291,20 +380,19 @@ async def discover_selector(url: str, price_hint: str) -> str:
     Raises:
         ScrapeError: if the page can't be fetched or no matching element found.
     """
-    html = await _fetch_page_slow(url)
+    # Use longer wait for discovery — JS needs more time on first load
+    html = await _fetch_page(url, wait_ms=4000)
     soup = BeautifulSoup(html, "html.parser")
 
-    # Build normalised forms of the hint for matching
     hint_clean = price_hint.strip()
-    hint_digits = re.sub(r"[^\d]", "", hint_clean)           # e.g. "799400"
-    hint_digits_nodecimal = re.sub(r"[^\d]", "", re.sub(r"\.\d+$", "", hint_clean))  # e.g. "7994"
+    hint_digits = re.sub(r"[^\d]", "", hint_clean)
+    hint_digits_nodecimal = re.sub(r"[^\d]", "", re.sub(r"\.\d+$", "", hint_clean))
 
     if not hint_digits:
         raise ScrapeError("Price hint contains no numeric digits")
 
     candidates = []
     for element in soup.find_all(True):
-        # Skip non-visible structural tags
         if element.name in ("script", "style", "meta", "head", "html", "body", "noscript"):
             continue
 
@@ -315,23 +403,25 @@ async def discover_selector(url: str, price_hint: str) -> str:
         text_digits = re.sub(r"[^\d]", "", text)
 
         matched = False
-
-        # Strategy 1: hint digits appear as substring of element digits
         if hint_digits and hint_digits in text_digits:
             matched = True
-
-        # Strategy 2: whole-number part of hint appears in element digits
-        # Handles cases where price renders as "7,994" but user typed "7994.00"
         if not matched and hint_digits_nodecimal and hint_digits_nodecimal in text_digits:
             matched = True
-
         if not matched:
             continue
 
-        # Score: prefer elements with fewer children (more leaf-like) and shorter text
+        # Skip elements whose parsed price is zero or None —
+        # these are hidden placeholders (e.g. Shopify span.money with 0.00)
+        parsed = _parse_price_string(text)
+        if parsed is None or parsed == 0.0:
+            continue
+
         child_count = len(list(element.children))
         text_length = len(text)
-        candidates.append((child_count, text_length, element))
+        # Pre-build selector and check uniqueness now, during candidate scoring
+        selector = _build_selector(element, soup)
+        is_unique = len(soup.select(selector)) == 1
+        candidates.append((not is_unique, child_count, text_length, element, selector))
 
     if not candidates:
         raise ScrapeError(
@@ -339,66 +429,66 @@ async def discover_selector(url: str, price_hint: str) -> str:
             "Double-check the price matches exactly what is shown, without currency symbols."
         )
 
-    # Most specific element wins
-    candidates.sort(key=lambda x: (x[0], x[1]))
-    best = candidates[0][2]
-
-    selector = _build_selector(best)
+    # Sort: unique selectors first (False < True), then fewest children, then shortest text
+    candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+    best = candidates[0][3]
+    selector = candidates[0][4]
     logger.info(f"discover_selector: found '{selector}' for price hint '{price_hint}' on {url}")
     return selector
 
 
-async def _fetch_page_slow(url: str) -> str:
+def _build_selector(element, soup: BeautifulSoup = None) -> str:
     """
-    Like _fetch_page but with a longer wait time for JS-heavy sites that are
-    slow to render price elements (e.g. Croma, Reliance Digital).
-    """
-    browserless_url = f"{settings.BROWSERLESS_URL}/content"
+    Build the most specific CSS selector for a BeautifulSoup element.
 
-    payload = {
-        "url": url,
-        "waitFor": 4000,            # 4s instead of 2s — gives JS more time to render
-        "gotoOptions": {
-            "waitUntil": "networkidle2",
-            "timeout": int(settings.SCRAPE_REQUEST_TIMEOUT) * 1000,
-        },
-    }
+    Strategy:
+      1. Try tag + each class individually — use if unique on page
+      2. Try tag + all classes combined — use if unique
+      3. Walk up ancestors (up to 4 levels) and try scoping:
+         ancestor_tag.ancestor_class element_tag.element_class
+      4. Fall back to tag + first class
 
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
-    }
-
-    try:
-        async with httpx.AsyncClient(timeout=settings.SCRAPE_REQUEST_TIMEOUT + 15) as client:
-            response = await client.post(
-                browserless_url,
-                content=json.dumps(payload),
-                headers=headers,
-            )
-            response.raise_for_status()
-            return response.text
-    except httpx.TimeoutException:
-        raise ScrapeError(f"Browserless timed out fetching: {url}")
-    except httpx.HTTPStatusError as e:
-        raise ScrapeError(f"Browserless returned HTTP {e.response.status_code} for: {url}")
-    except httpx.RequestError as e:
-        raise ScrapeError(f"Could not reach browserless service: {e}")
-
-
-def _build_selector(element) -> str:
-    """
-    Build a reasonably specific CSS selector for a BeautifulSoup element.
-
-    Strategy (in order of preference):
-      1. tag + first class name  e.g. "div.Nx9bqj"
-      2. tag only                e.g. "span"
-
-    We intentionally keep it simple — a single class is usually stable enough
-    and avoids over-specific selectors that break on minor page changes.
+    The uniqueness check prevents returning selectors like span.money that
+    match multiple elements with different values across the page.
     """
     tag = element.name
     classes = element.get("class", [])
-    if classes:
-        return f"{tag}.{classes[0]}"
-    return tag
+
+    if not classes:
+        return tag
+
+    if soup is not None:
+        # Strategy 1: try each class individually
+        for cls in classes:
+            selector = f"{tag}.{cls}"
+            if len(soup.select(selector)) == 1:
+                return selector
+
+        # Strategy 2: combine all classes
+        if len(classes) > 1:
+            combined = ".".join(classes)
+            selector = f"{tag}.{combined}"
+            if len(soup.select(selector)) == 1:
+                return selector
+
+        # Strategy 3: walk up ancestors and scope
+        base = f"{tag}.{classes[0]}"
+        ancestor = element.parent
+        for _ in range(4):
+            if ancestor is None or ancestor.name in ("html", "body", None):
+                break
+            anc_tag = ancestor.name
+            anc_classes = ancestor.get("class", [])
+            # Try ancestor tag alone
+            selector = f"{anc_tag} {base}"
+            if len(soup.select(selector)) == 1:
+                return selector
+            # Try ancestor tag + each class
+            for acls in anc_classes:
+                selector = f"{anc_tag}.{acls} {base}"
+                if len(soup.select(selector)) == 1:
+                    return selector
+            ancestor = ancestor.parent
+
+    # Fall back to first class
+    return f"{tag}.{classes[0]}"

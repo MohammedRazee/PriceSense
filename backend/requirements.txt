@@ -14,12 +14,13 @@ bcrypt==4.0.1
 # HTTP form parsing (needed for OAuth2PasswordRequestForm)
 python-multipart==0.0.9
 
-# Phase 2 — Scraping
+# Scraping
 httpx==0.27.0
+playwright==1.44.0
 beautifulsoup4==4.12.3
 apscheduler==3.10.4
 
-# Phase 3 - Requirements
+# ML / Analytics
 scikit-learn==1.4.2
 pandas==2.2.2
 numpy==1.26.4
