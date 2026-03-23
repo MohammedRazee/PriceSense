@@ -13,6 +13,9 @@ class CompetitorBase(BaseModel):
 
 class CompetitorCreate(CompetitorBase):
     product_id: int
+    # price_hint is used at creation time to auto-discover the CSS selector.
+    # It is never stored — it drives discover_selector() in the endpoint.
+    price_hint: Optional[str] = None
 
 
 class CompetitorUpdate(BaseModel):

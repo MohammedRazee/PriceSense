@@ -102,29 +102,47 @@ const SITE_KEYS = ['amazon', 'flipkart', 'custom']
 
 function AddCompetitorModal({ productId, onClose, onCreated }) {
   const [form, setForm] = useState({
-    name: '', url: '', site_key: 'amazon', css_selector: '',
+    name: '', url: '', site_key: 'amazon', price_hint: '',
   })
-  const [error,   setError]   = useState(null)
-  const [loading, setLoading] = useState(false)
+  const [error,     setError]     = useState(null)
+  const [loading,   setLoading]   = useState(false)
+  const [discovering, setDiscovering] = useState(false)
 
   async function handleSubmit(e) {
     e.preventDefault()
     setError(null)
+
+    // Validate price hint is provided for custom sites
+    if (form.site_key === 'custom' && !form.price_hint.trim()) {
+      setError('Please enter the current price shown on the page.')
+      return
+    }
+
     setLoading(true)
+    if (form.site_key === 'custom') {
+      setDiscovering(true)
+    }
+
     try {
-      const comp = await competitorsApi.create({
-        product_id:   productId,
-        name:         form.name.trim() || null,
-        url:          form.url.trim(),
-        site_key:     form.site_key,
-        css_selector: form.css_selector.trim() || null,
-      })
+      const payload = {
+        product_id: productId,
+        name:       form.name.trim() || null,
+        url:        form.url.trim(),
+        site_key:   form.site_key,
+      }
+
+      if (form.site_key === 'custom') {
+        payload.price_hint = form.price_hint.trim()
+      }
+
+      const comp = await competitorsApi.create(payload)
       onCreated(comp)
       onClose()
     } catch (err) {
       setError(err.message)
     } finally {
       setLoading(false)
+      setDiscovering(false)
     }
   }
 
@@ -145,27 +163,51 @@ function AddCompetitorModal({ productId, onClose, onCreated }) {
         <div>
           <label className="input-label">Site *</label>
           <select className="input bg-white" value={form.site_key}
-            onChange={e => setForm(f => ({ ...f, site_key: e.target.value }))}>
+            onChange={e => setForm(f => ({ ...f, site_key: e.target.value, price_hint: '' }))}>
             {SITE_KEYS.map(k => (
               <option key={k} value={k}>{k.charAt(0).toUpperCase() + k.slice(1)}</option>
             ))}
           </select>
         </div>
+
         {form.site_key === 'custom' && (
           <div>
-            <label className="input-label">CSS selector *</label>
-            <input type="text" className="input font-mono text-xs"
-              placeholder=".price, span[class*='price']"
-              value={form.css_selector} onChange={e => setForm(f => ({ ...f, css_selector: e.target.value }))} />
-            <p className="text-xs text-slate-400 mt-1">CSS selector pointing to the price element</p>
+            <label className="input-label">Current price on this page *</label>
+            <input
+              type="text"
+              className="input"
+              placeholder="e.g. 6999 or 6,999"
+              value={form.price_hint}
+              onChange={e => setForm(f => ({ ...f, price_hint: e.target.value }))}
+            />
+            <p className="text-xs text-slate-400 mt-1">
+              Open the page, find the price, and type it here exactly as shown.
+              We'll locate the right element automatically.
+            </p>
           </div>
         )}
-        {error && <p className="text-rose-600 text-sm bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">{error}</p>}
+
+        {/* Discovery loading state */}
+        {discovering && (
+          <div className="flex items-center gap-2 text-sm text-indigo-600 bg-indigo-50 border border-indigo-100 rounded-xl px-3 py-2">
+            <Spinner size="sm" />
+            <span>Locating price element on page… this may take a minute.</span>
+          </div>
+        )}
+
+        {error && (
+          <p className="text-rose-600 text-sm bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">
+            {error}
+          </p>
+        )}
+
         <div className="flex justify-end gap-2 pt-1">
-          <button type="button" className="btn-secondary" onClick={onClose}>Cancel</button>
+          <button type="button" className="btn-secondary" onClick={onClose} disabled={loading}>
+            Cancel
+          </button>
           <button type="submit" className="btn-primary" disabled={loading}>
             {loading ? <Spinner size="sm" /> : null}
-            {loading ? 'Saving…' : 'Add competitor'}
+            {loading ? (discovering ? 'Detecting…' : 'Saving…') : 'Add competitor'}
           </button>
         </div>
       </form>
@@ -193,7 +235,6 @@ function CompetitorRow({ competitor, onNavigate, onDeleted }) {
     try {
       const res = await scraperApi.trigger(competitor.id)
       setScrapeMsg({ ok: true, text: `Scraped: ${fmt(res.price)}` })
-      // Refresh analytics after scrape
       const fresh = await analyticsApi.forCompetitor(competitor.id)
       setAnalytics(fresh)
     } catch (err) {
@@ -206,7 +247,7 @@ function CompetitorRow({ competitor, onNavigate, onDeleted }) {
 
   async function handleDelete(e) {
     e.stopPropagation()
-    if (!window.confirm(`Remove ${competitor.name || competitor.site_key} as a competitor?`)) return
+    if (!window.confirm(`Remove "${competitor.name}"?`)) return
     try {
       await competitorsApi.remove(competitor.id)
       onDeleted(competitor.id)
@@ -215,24 +256,17 @@ function CompetitorRow({ competitor, onNavigate, onDeleted }) {
     }
   }
 
-  const trend = analytics?.partial ? null : analytics?.trend_direction
-  const rec   = analytics?.partial ? null : analytics?.recommendation
+  const trend = analytics?.trend_direction
+  const rec   = analytics?.recommendation
 
   return (
     <div
-      className="flex items-center gap-4 p-4 rounded-xl hover:bg-slate-50 cursor-pointer transition-colors duration-150 group"
+      className="flex items-center gap-4 px-4 py-3 rounded-xl cursor-pointer hover:bg-slate-50 transition-colors group"
       onClick={() => onNavigate(competitor.id)}
     >
-      {/* Site key icon */}
-      <div className="w-8 h-8 rounded-lg bg-slate-100 flex items-center justify-center shrink-0 text-xs font-bold text-slate-500 uppercase">
-        {competitor.site_key?.slice(0, 2) ?? '??'}
-      </div>
-
       {/* Name + URL */}
       <div className="flex-1 min-w-0">
-        <p className="font-medium text-slate-800 text-sm truncate">
-          {competitor.name || competitor.site_key}
-        </p>
+        <p className="text-sm font-medium text-slate-800 truncate">{competitor.name || competitor.url}</p>
         <p className="text-xs text-slate-400 truncate">{competitor.url}</p>
         {scrapeMsg && (
           <p className={`text-xs mt-0.5 ${scrapeMsg.ok ? 'text-emerald-600' : 'text-rose-500'}`}>
