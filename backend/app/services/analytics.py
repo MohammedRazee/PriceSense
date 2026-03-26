@@ -152,6 +152,173 @@ def analyse_competitor(
     )
 
 
+def analyse_product(
+    db: Session,
+    product: Product,
+    *,
+    window_days: int = DEFAULT_WINDOW_DAYS,
+    forecast_days: int = DEFAULT_FORECAST_DAYS,
+) -> dict:
+    """
+    Aggregate analytics across ALL active competitors for a single product.
+
+    Strategy:
+      1. Run analyse_competitor() for each active competitor that has price data.
+      2. Collect all non-partial forecasted prices.
+      3. Compute the market floor (minimum forecasted price across competitors).
+      4. Derive one suggested price for the product owner using the same
+         threshold logic as the single-competitor path.
+      5. Summarise trend signals (majority vote).
+
+    Returns a dict:
+      {
+        "product_id": int,
+        "our_price": float | None,
+        "competitor_count": int,          # total active competitors
+        "analysed_count": int,            # competitors with enough data
+        "market_floor": float | None,     # lowest forecasted competitor price
+        "market_ceiling": float | None,   # highest forecasted competitor price
+        "market_avg": float | None,       # mean forecasted competitor price
+        "dominant_trend": str | None,     # "rising" / "falling" / "stable"
+        "suggested_price": float | None,  # AI-derived suggested price
+        "suggestion_basis": str,          # human-readable explanation
+        "competitors": list[dict],        # per-competitor summary
+      }
+    """
+    our_price: Optional[float] = product.our_price
+
+    active_competitors = (
+        db.query(Competitor)
+        .filter(
+            Competitor.product_id == product.id,
+            Competitor.is_active == True,
+        )
+        .all()
+    )
+
+    if not active_competitors:
+        return {
+            "product_id": product.id,
+            "our_price": our_price,
+            "competitor_count": 0,
+            "analysed_count": 0,
+            "market_floor": None,
+            "market_ceiling": None,
+            "market_avg": None,
+            "dominant_trend": None,
+            "suggested_price": None,
+            "suggestion_basis": "No active competitors found.",
+            "competitors": [],
+        }
+
+    competitor_summaries = []
+    forecasted_prices: list[float] = []
+    trend_votes: list[str] = []
+
+    for comp in active_competitors:
+        result = analyse_competitor(
+            db, comp,
+            window_days=window_days,
+            forecast_days=forecast_days,
+        )
+
+        summary = {
+            "competitor_id": comp.id,
+            "competitor_name": comp.name,
+            "competitor_url": comp.url,
+            "last_known_price": result.last_known_price,
+            "forecasted_price": result.forecasted_price,
+            "trend_direction": result.trend_direction.value if hasattr(result.trend_direction, 'value') else result.trend_direction,
+            "volatility_score": result.volatility_score,
+            "recommendation": result.recommendation.value if hasattr(result.recommendation, 'value') else result.recommendation,
+            "partial": result.partial,
+            "warning": result.warning,
+        }
+        competitor_summaries.append(summary)
+
+        # Only include non-partial results with a valid forecast in aggregates
+        if not result.partial and result.forecasted_price is not None:
+            forecasted_prices.append(result.forecasted_price)
+            if result.trend_direction:
+                trend_votes.append(result.trend_direction.value if hasattr(result.trend_direction, 'value') else result.trend_direction)
+
+    # ── Aggregate stats ───────────────────────────────────────────────────────
+    if not forecasted_prices:
+        # Fall back to last_known_prices if no forecasts available
+        known_prices = [
+            s["last_known_price"]
+            for s in competitor_summaries
+            if s["last_known_price"] is not None
+        ]
+        if known_prices:
+            market_floor = min(known_prices)
+            market_ceiling = max(known_prices)
+            market_avg = sum(known_prices) / len(known_prices)
+            basis = "Based on last known competitor prices (insufficient history for forecasting)."
+        else:
+            return {
+                "product_id": product.id,
+                "our_price": our_price,
+                "competitor_count": len(active_competitors),
+                "analysed_count": 0,
+                "market_floor": None,
+                "market_ceiling": None,
+                "market_avg": None,
+                "dominant_trend": None,
+                "suggested_price": None,
+                "suggestion_basis": "No competitor price data available yet. Run a scrape first.",
+                "competitors": competitor_summaries,
+            }
+    else:
+        market_floor = min(forecasted_prices)
+        market_ceiling = max(forecasted_prices)
+        market_avg = sum(forecasted_prices) / len(forecasted_prices)
+        basis = f"Based on {len(forecasted_prices)} competitor forecast(s) over {forecast_days} days."
+
+    # ── Dominant trend (majority vote) ────────────────────────────────────────
+    dominant_trend: Optional[str] = None
+    if trend_votes:
+        from collections import Counter
+        counts = Counter(trend_votes)
+        dominant_trend = counts.most_common(1)[0][0]
+
+    # ── Suggested price ───────────────────────────────────────────────────────
+    # Use market_floor (lowest forecasted competitor price) as the reference.
+    # Same threshold logic as single-competitor path.
+    suggested_price: Optional[float] = None
+    if our_price and our_price > 0 and market_floor is not None:
+        diff_fraction = (market_floor - our_price) / our_price
+
+        if diff_fraction >= LOWER_THRESHOLD:
+            # Market floor is above us — we have room to raise
+            suggested_price = round(market_floor * 0.99, 4)
+            basis += " Competitors are priced higher — consider raising your price."
+        elif diff_fraction <= -RAISE_THRESHOLD:
+            # Market floor is below us — we need to lower to stay competitive
+            suggested_price = round(market_floor * 0.99, 4)
+            basis += " A competitor is priced lower — consider lowering to stay competitive."
+        else:
+            # Within threshold — hold current price
+            suggested_price = round(our_price, 4)
+            basis += " Your price is competitive. No change recommended."
+    elif our_price is None:
+        basis += " Set your product price to receive a pricing suggestion."
+
+    return {
+        "product_id": product.id,
+        "our_price": our_price,
+        "competitor_count": len(active_competitors),
+        "analysed_count": len(forecasted_prices),
+        "market_floor": round(market_floor, 4) if market_floor is not None else None,
+        "market_ceiling": round(market_ceiling, 4) if market_ceiling is not None else None,
+        "market_avg": round(market_avg, 4) if market_avg is not None else None,
+        "dominant_trend": dominant_trend,
+        "suggested_price": suggested_price,
+        "suggestion_basis": basis,
+        "competitors": competitor_summaries,
+    }
+
+
 # ── Internal helpers ─────────────────────────────────────────────────────────
 
 def _build_dataframe(logs: list[PriceLog]) -> pd.DataFrame:

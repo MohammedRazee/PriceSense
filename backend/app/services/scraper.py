@@ -119,7 +119,7 @@ async def _fetch_page_httpx(url: str) -> str:
     """
     headers = {
         "User-Agent": settings.SCRAPE_USER_AGENT,
-        "Accept-Language": "en-IN,en;q=0.9",
+        "Accept-Language": "en-GB,en;q=0.9",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Encoding": "gzip, deflate, br",
         "Connection": "keep-alive",
@@ -200,10 +200,10 @@ async def _fetch_page_attempt(url: str, wait_ms: int, disable_http2: bool) -> st
                     "AppleWebKit/537.36 (KHTML, like Gecko) "
                     "Chrome/123.0.0.0 Safari/537.36"
                 ),
-                locale="en-IN",
-                timezone_id="Asia/Kolkata",
+                locale="en-GB",
+                timezone_id="Europe/London",
                 extra_http_headers={
-                    "Accept-Language": "en-IN,en;q=0.9",
+                    "Accept-Language": "en-GB,en;q=0.9",
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
                 },
             )
@@ -350,7 +350,7 @@ def _persist(db: Session, competitor: Competitor, price: float) -> None:
 
     log = PriceLog(
         price=price,
-        currency="INR",
+        currency="GBP",
         scraped_at=now,
         competitor_id=competitor.id,
     )
@@ -380,7 +380,6 @@ async def discover_selector(url: str, price_hint: str) -> str:
     Raises:
         ScrapeError: if the page can't be fetched or no matching element found.
     """
-    # Use longer wait for discovery — JS needs more time on first load
     html = await _fetch_page(url, wait_ms=4000)
     soup = BeautifulSoup(html, "html.parser")
 
@@ -392,7 +391,10 @@ async def discover_selector(url: str, price_hint: str) -> str:
         raise ScrapeError("Price hint contains no numeric digits")
 
     candidates = []
-    for element in soup.find_all(True):
+    all_elements = soup.find_all(True)
+    total_elements = len(all_elements)
+
+    for idx, element in enumerate(all_elements):
         if element.name in ("script", "style", "meta", "head", "html", "body", "noscript"):
             continue
 
@@ -410,18 +412,39 @@ async def discover_selector(url: str, price_hint: str) -> str:
         if not matched:
             continue
 
-        # Skip elements whose parsed price is zero or None —
-        # these are hidden placeholders (e.g. Shopify span.money with 0.00)
+        # Skip elements whose parsed price is zero or None
         parsed = _parse_price_string(text)
         if parsed is None or parsed == 0.0:
             continue
 
+        # ── Noise filter: skip elements inside known non-primary sections ──────
+        # Walk up ancestors and check for class/id names that indicate
+        # related products, recommendations, basket summaries, RRP strikethroughs
+        if _is_in_noise_section(element):
+            logger.debug("discover_selector: skipping noise-section element: %s", text[:40])
+            continue
+
+        # ── Skip strikethrough/was-price elements ─────────────────────────────
+        if _is_strikethrough_price(element):
+            logger.debug("discover_selector: skipping strikethrough element: %s", text[:40])
+            continue
+
         child_count = len(list(element.children))
         text_length = len(text)
-        # Pre-build selector and check uniqueness now, during candidate scoring
+
         selector = _build_selector(element, soup)
         is_unique = len(soup.select(selector)) == 1
-        candidates.append((not is_unique, child_count, text_length, element, selector))
+
+        # Position score: elements appearing earlier in the DOM are more likely
+        # to be the primary product price (0.0 = first, 1.0 = last)
+        position_score = idx / max(total_elements, 1)
+
+        # Score tuple — lower is better:
+        # 1. non-unique selector (True > False)
+        # 2. position in DOM (earlier = lower score = better)
+        # 3. child count (fewer children = more leaf-like = better)
+        # 4. text length (shorter = more price-specific)
+        candidates.append((not is_unique, position_score, child_count, text_length, element, selector))
 
     if not candidates:
         raise ScrapeError(
@@ -429,12 +452,90 @@ async def discover_selector(url: str, price_hint: str) -> str:
             "Double-check the price matches exactly what is shown, without currency symbols."
         )
 
-    # Sort: unique selectors first (False < True), then fewest children, then shortest text
-    candidates.sort(key=lambda x: (x[0], x[1], x[2]))
-    best = candidates[0][3]
-    selector = candidates[0][4]
-    logger.info(f"discover_selector: found '{selector}' for price hint '{price_hint}' on {url}")
+    candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+    selector = candidates[0][5]
+    logger.info("discover_selector: found '%s' for price hint '%s' on %s", selector, price_hint, url)
     return selector
+
+
+# CSS class/id fragments that indicate noise sections on product pages.
+# Elements inside ancestors with these strings in class or id are skipped.
+_NOISE_SECTION_SIGNALS = {
+    # Related / recommended product carousels
+    "related", "recommended", "recommendation", "similar", "also-viewed",
+    "also_viewed", "also-bought", "upsell", "upsell", "cross-sell", "crosssell",
+    "carousel", "slider", "recently-viewed", "recently_viewed",
+    "people-also", "customers-also", "you-may-also", "you_may",
+    "viewed-products", "product-suggestions", "suggested-products",
+    # Basket / cart summaries
+    "basket-summary", "cart-summary", "order-summary", "mini-cart",
+    "minicart", "mini_cart", "cart-total", "basket-total",
+    # Footer / header noise
+    "site-footer", "site-header", "page-footer", "page-header",
+    "footer-", "header-",
+    # Breadcrumb / navigation price mentions
+    "breadcrumb", "navigation", "nav-",
+    # Klarna / payment instalments
+    "klarna", "clearpay", "laybuy", "afterpay", "paybright",
+    "instalment", "installment", "payment-option",
+}
+
+
+def _is_in_noise_section(element) -> bool:
+    """
+    Walk up ancestors (up to 8 levels) and return True if any ancestor
+    has a class or id that matches a known noise section signal.
+    """
+    ancestor = element.parent
+    for _ in range(8):
+        if ancestor is None or ancestor.name in ("html", "body", None):
+            break
+        # Check id
+        el_id = (ancestor.get("id") or "").lower()
+        for signal in _NOISE_SECTION_SIGNALS:
+            if signal in el_id:
+                return True
+        # Check classes
+        for cls in ancestor.get("class", []):
+            cls_lower = cls.lower()
+            for signal in _NOISE_SECTION_SIGNALS:
+                if signal in cls_lower:
+                    return True
+        ancestor = ancestor.parent
+    return False
+
+
+def _is_strikethrough_price(element) -> bool:
+    """
+    Return True if the element itself or its immediate parent looks like
+    a strikethrough / was-price / RRP element.
+
+    Checks tag name (s, del, strike) and common class name patterns.
+    """
+    # Strikethrough HTML tags
+    if element.name in ("s", "del", "strike"):
+        return True
+    if element.parent and element.parent.name in ("s", "del", "strike"):
+        return True
+
+    # Class-based was/rrp/original price signals
+    price_noise_classes = {
+        "was", "rrp", "original", "old-price", "old_price", "price-old",
+        "price-was", "price_was", "compare", "compare-at", "compare_at",
+        "before", "before-price", "regular-price", "regular_price",
+        "list-price", "list_price", "crossed", "strike", "strikethrough",
+        "price-rrp", "price_rrp", "save", "saving",
+    }
+
+    for el in (element, element.parent):
+        if el is None:
+            continue
+        for cls in el.get("class", []):
+            cls_lower = cls.lower()
+            for signal in price_noise_classes:
+                if signal in cls_lower:
+                    return True
+    return False
 
 
 def _build_selector(element, soup: BeautifulSoup = None) -> str:

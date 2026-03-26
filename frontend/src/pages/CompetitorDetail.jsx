@@ -21,15 +21,15 @@ ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Filler, 
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-function fmt(price, currency = 'INR') {
+function fmt(price, currency = 'GBP') {
   if (price == null) return '—'
-  return new Intl.NumberFormat('en-IN', { style: 'currency', currency, maximumFractionDigits: 2 })
+  return new Intl.NumberFormat('en-GB', { style: 'currency', currency, maximumFractionDigits: 2 })
     .format(price)
 }
 
 function fmtDate(str) {
   if (!str) return '—'
-  return new Date(str).toLocaleDateString('en-IN', {
+  return new Date(str).toLocaleDateString('en-GB', {
     day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
   })
 }
@@ -122,7 +122,7 @@ function PriceChart({ logs }) {
   const sorted = [...logs].sort((a, b) => new Date(a.scraped_at) - new Date(b.scraped_at))
 
   const labels = sorted.map(l =>
-    new Date(l.scraped_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })
+    new Date(l.scraped_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
   )
   const prices = sorted.map(l => l.price)
 
@@ -274,7 +274,7 @@ export default function CompetitorDetail() {
     setScrapeMsg(null)
     try {
       const res = await scraperApi.trigger(id)
-      setScrapeMsg({ ok: true, text: `Scraped ₹${res.price} successfully` })
+      setScrapeMsg({ ok: true, text: `Scraped £${res.price.toFixed(2)} successfully` })
       // Reload logs and analytics after scrape
       const [freshLogs, freshAnalytics] = await Promise.all([
         priceLogsApi.list(id),

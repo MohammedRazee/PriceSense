@@ -9,9 +9,9 @@ import Modal from '../components/Modal'
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-function fmt(price, currency = 'INR') {
+function fmt(price, currency = 'GBP') {
   if (price == null) return '—'
-  return new Intl.NumberFormat('en-IN', { style: 'currency', currency, maximumFractionDigits: 2 })
+  return new Intl.NumberFormat('en-GB', { style: 'currency', currency, maximumFractionDigits: 2 })
     .format(price)
 }
 
@@ -195,14 +195,14 @@ function AddProductModal({ onClose, onCreated }) {
           />
         </div>
         <div>
-          <label className="input-label">Our price (₹) *</label>
+          <label className="input-label">Our price (£) *</label>
           <input
             type="number"
             required
             min="0"
             step="0.01"
             className="input"
-            placeholder="e.g. 79990"
+            placeholder="e.g. 299.99"
             value={form.our_price}
             onChange={e => setForm(f => ({ ...f, our_price: e.target.value }))}
           />

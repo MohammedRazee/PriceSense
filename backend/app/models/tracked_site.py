@@ -12,9 +12,20 @@ class TrackedSite(Base):
     url = Column(String, nullable=False)
     name = Column(String, nullable=False)
 
+    # Tier 1 crawl status
     # "pending" → "crawling" → "done" / "failed"
     crawl_status = Column(String, default="pending", nullable=False)
     last_crawled_at = Column(DateTime(timezone=True), nullable=True)
+
+    # Tier 2 discovery status
+    # None → "running" → "done" / "failed"
+    discovery_status = Column(String, nullable=True)
+    last_discovered_at = Column(DateTime(timezone=True), nullable=True)
+
+    # Full pipeline status (T1 → T2 → T3 trigger)
+    # None → "running" → "done" / "failed"
+    pipeline_status = Column(String, nullable=True)
+    last_pipeline_at = Column(DateTime(timezone=True), nullable=True)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 

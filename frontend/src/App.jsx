@@ -1,13 +1,14 @@
 import { Routes, Route, Navigate } from 'react-router-dom'
 import { useAuth } from './context/AuthContext'
 
-import Login          from './pages/Login'
-import Register       from './pages/Register'
-import Dashboard      from './pages/Dashboard'
-import ProductDetail  from './pages/ProductDetail'
+import Login            from './pages/Login'
+import Register         from './pages/Register'
+import Dashboard        from './pages/Dashboard'
+import ProductDetail    from './pages/ProductDetail'
 import CompetitorDetail from './pages/CompetitorDetail'
-import AppLayout      from './components/AppLayout'
-import Spinner        from './components/Spinner'
+import Sites            from './pages/Sites'
+import AppLayout        from './components/AppLayout'
+import Spinner          from './components/Spinner'
 
 // Redirects unauthenticated users to /login
 function ProtectedRoute({ children }) {
@@ -34,9 +35,10 @@ export default function App() {
 
       {/* Protected — wrapped in shared sidebar layout */}
       <Route path="/" element={<ProtectedRoute><AppLayout /></ProtectedRoute>}>
-        <Route index                              element={<Dashboard />} />
-        <Route path="products/:id"                element={<ProductDetail />} />
-        <Route path="competitors/:id"             element={<CompetitorDetail />} />
+        <Route index                   element={<Dashboard />} />
+        <Route path="products/:id"     element={<ProductDetail />} />
+        <Route path="competitors/:id"  element={<CompetitorDetail />} />
+        <Route path="sites"            element={<Sites />} />
       </Route>
 
       {/* Catch-all */}

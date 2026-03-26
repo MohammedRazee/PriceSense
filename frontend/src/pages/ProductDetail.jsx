@@ -4,14 +4,15 @@ import { productsApi } from '../api/products'
 import { competitorsApi } from '../api/competitors'
 import { analyticsApi } from '../api/analytics'
 import { scraperApi } from '../api/scraper'
+import { suggestedPriceApi } from '../api/sites'
 import Spinner from '../components/Spinner'
 import Modal from '../components/Modal'
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-function fmt(price, currency = 'INR') {
+function fmt(price, currency = 'GBP') {
   if (price == null) return '—'
-  return new Intl.NumberFormat('en-IN', { style: 'currency', currency, maximumFractionDigits: 2 })
+  return new Intl.NumberFormat('en-GB', { style: 'currency', currency, maximumFractionDigits: 2 })
     .format(price)
 }
 
@@ -33,6 +34,169 @@ const REC_MAP = {
   lower: { cls: 'badge-lower', label: '↓ Lower' },
   raise: { cls: 'badge-raise', label: '↑ Raise' },
   hold:  { cls: 'badge-hold',  label: '→ Hold' },
+}
+
+// ── AI Suggested Price Panel ──────────────────────────────────────────────────
+
+function SuggestedPricePanel({ productId, ourPrice }) {
+  const [data,    setData]    = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [error,   setError]   = useState(null)
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    setError(null)
+    try {
+      const result = await suggestedPriceApi.get(productId)
+      setData(result)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setLoading(false)
+    }
+  }, [productId])
+
+  useEffect(() => { load() }, [load])
+
+  if (loading) return (
+    <div className="card p-5 flex items-center gap-3">
+      <Spinner size="sm" />
+      <span className="text-sm text-slate-400">Loading AI pricing analysis…</span>
+    </div>
+  )
+
+  if (error) return (
+    <div className="card p-5 flex items-center justify-between gap-3">
+      <span className="text-sm text-slate-400">AI pricing unavailable: {error}</span>
+      <button className="btn-secondary text-xs py-1" onClick={load}>Retry</button>
+    </div>
+  )
+
+  if (!data) return null
+
+  // Determine action colour based on suggestion vs our price
+  const noData    = data.competitor_count === 0 || data.suggested_price == null
+  const hasSuggestion = data.suggested_price != null && data.suggested_price !== ourPrice
+  const isRaise   = data.suggested_price > ourPrice
+  const isLower   = data.suggested_price < ourPrice
+
+  const accentClass = noData
+    ? 'border-slate-200 bg-slate-50'
+    : isRaise
+    ? 'border-emerald-200 bg-emerald-50'
+    : isLower
+    ? 'border-amber-200 bg-amber-50'
+    : 'border-blue-200 bg-blue-50'
+
+  const priceClass = noData
+    ? 'text-slate-400'
+    : isRaise
+    ? 'text-emerald-600'
+    : isLower
+    ? 'text-amber-600'
+    : 'text-blue-600'
+
+  const trendLabel = data.dominant_trend
+    ? { rising: '↑ Rising market', falling: '↓ Falling market', stable: '→ Stable market' }[data.dominant_trend]
+    : null
+
+  return (
+    <div className={`card p-5 border-2 ${accentClass}`}>
+      <div className="flex items-start justify-between gap-4 flex-wrap">
+        {/* Left — suggestion */}
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-2 mb-1">
+            <svg viewBox="0 0 20 20" fill="currentColor" className={`w-4 h-4 shrink-0 ${priceClass}`}>
+              <path fillRule="evenodd" d="M11.3 1.046A1 1 0 0112 2v5h4a1 1 0 01.82 1.573l-7 10A1 1 0 018 18v-5H4a1 1 0 01-.82-1.573l7-10a1 1 0 011.12-.38z" clipRule="evenodd" />
+            </svg>
+            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wide">AI Suggested Price</span>
+            {trendLabel && (
+              <span className="text-xs text-slate-400 bg-white rounded-full px-2 py-0.5 border border-slate-200">
+                {trendLabel}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-baseline gap-2 mt-1">
+            <span className={`text-2xl font-display font-bold ${priceClass}`}>
+              {noData ? '—' : fmt(data.suggested_price)}
+            </span>
+            {!noData && hasSuggestion && (
+              <span className="text-sm text-slate-400">
+                {isRaise ? '▲' : '▼'}
+                {' '}{fmt(Math.abs(data.suggested_price - ourPrice))} from current
+              </span>
+            )}
+            {!noData && !hasSuggestion && (
+              <span className="text-sm text-slate-400">No change needed</span>
+            )}
+          </div>
+
+          <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
+            {data.suggestion_basis}
+          </p>
+        </div>
+
+        {/* Right — market stats */}
+        {data.competitor_count > 0 && (
+          <div className="grid grid-cols-3 gap-3 shrink-0">
+            <Stat label="Market floor" value={fmt(data.market_floor)} />
+            <Stat label="Market avg" value={fmt(data.market_avg)} />
+            <Stat label="Competitors" value={data.competitor_count} />
+          </div>
+        )}
+      </div>
+
+      {/* Per-competitor breakdown */}
+      {data.competitors && data.competitors.length > 0 && (
+        <div className="mt-4 pt-3 border-t border-white/60">
+          <p className="text-xs font-medium text-slate-500 mb-2">Competitor breakdown</p>
+          <div className="space-y-1.5">
+            {data.competitors.map(c => (
+              <div key={c.competitor_id} className="flex items-center justify-between gap-3 text-xs">
+                <a
+                  href={c.competitor_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-slate-600 hover:text-indigo-600 hover:underline truncate max-w-[280px]"
+                >
+                  {c.competitor_name || c.competitor_url}
+                </a>
+                <div className="flex items-center gap-2 shrink-0">
+                  {c.forecasted_price != null
+                    ? <span className="text-slate-700 font-medium">{fmt(c.forecasted_price)} <span className="text-slate-400 font-normal">(forecast)</span></span>
+                    : c.last_known_price != null
+                    ? <span className="text-slate-500">{fmt(c.last_known_price)} <span className="text-slate-400">(last known)</span></span>
+                    : <span className="text-slate-300">No data</span>
+                  }
+                  {c.trend_direction && (
+                    <span className={TREND_MAP[c.trend_direction]?.cls + ' badge'}>
+                      {TREND_MAP[c.trend_direction]?.label}
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="mt-3 flex justify-end">
+        <button className="text-xs text-slate-400 hover:text-slate-600" onClick={load}>
+          ↺ Refresh
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function Stat({ label, value }) {
+  return (
+    <div className="text-center bg-white/70 rounded-xl px-3 py-2 border border-white">
+      <p className="text-xs text-slate-400">{label}</p>
+      <p className="text-sm font-display font-bold text-slate-700 mt-0.5">{value ?? '—'}</p>
+    </div>
+  )
 }
 
 // ── Edit product modal ────────────────────────────────────────────────────────
@@ -79,7 +243,7 @@ function EditProductModal({ product, onClose, onSaved }) {
             value={form.sku} onChange={e => setForm(f => ({ ...f, sku: e.target.value }))} />
         </div>
         <div>
-          <label className="input-label">Our price (₹) *</label>
+          <label className="input-label">Our price (£) *</label>
           <input type="number" required min="0" step="0.01" className="input"
             value={form.our_price} onChange={e => setForm(f => ({ ...f, our_price: e.target.value }))} />
         </div>
@@ -112,16 +276,13 @@ function AddCompetitorModal({ productId, onClose, onCreated }) {
     e.preventDefault()
     setError(null)
 
-    // Validate price hint is provided for custom sites
     if (form.site_key === 'custom' && !form.price_hint.trim()) {
       setError('Please enter the current price shown on the page.')
       return
     }
 
     setLoading(true)
-    if (form.site_key === 'custom') {
-      setDiscovering(true)
-    }
+    if (form.site_key === 'custom') setDiscovering(true)
 
     try {
       const payload = {
@@ -130,11 +291,9 @@ function AddCompetitorModal({ productId, onClose, onCreated }) {
         url:        form.url.trim(),
         site_key:   form.site_key,
       }
-
       if (form.site_key === 'custom') {
         payload.price_hint = form.price_hint.trim()
       }
-
       const comp = await competitorsApi.create(payload)
       onCreated(comp)
       onClose()
@@ -187,7 +346,6 @@ function AddCompetitorModal({ productId, onClose, onCreated }) {
           </div>
         )}
 
-        {/* Discovery loading state */}
         {discovering && (
           <div className="flex items-center gap-2 text-sm text-indigo-600 bg-indigo-50 border border-indigo-100 rounded-xl px-3 py-2">
             <Spinner size="sm" />
@@ -207,7 +365,9 @@ function AddCompetitorModal({ productId, onClose, onCreated }) {
           </button>
           <button type="submit" className="btn-primary" disabled={loading}>
             {loading ? <Spinner size="sm" /> : null}
-            {loading ? (discovering ? 'Detecting…' : 'Saving…') : 'Add competitor'}
+            {loading && form.site_key !== 'custom' ? 'Adding…' : null}
+            {loading && form.site_key === 'custom' ? 'Discovering…' : null}
+            {!loading ? 'Add competitor' : null}
           </button>
         </div>
       </form>
@@ -218,69 +378,56 @@ function AddCompetitorModal({ productId, onClose, onCreated }) {
 // ── Competitor row ────────────────────────────────────────────────────────────
 
 function CompetitorRow({ competitor, onNavigate, onDeleted }) {
-  const [analytics, setAnalytics] = useState(null)
-  const [scraping,  setScraping]  = useState(false)
-  const [scrapeMsg, setScrapeMsg] = useState(null)
+  const [scraping, setScraping] = useState(false)
+  const [localComp, setLocalComp] = useState(competitor)
 
-  useEffect(() => {
-    analyticsApi.forCompetitor(competitor.id)
-      .then(setAnalytics)
-      .catch(() => {})
-  }, [competitor.id])
+  const analytics = localComp._analytics || {}
+  const trend = analytics.trend_direction
+  const rec   = analytics.recommendation
 
   async function handleScrape(e) {
     e.stopPropagation()
     setScraping(true)
-    setScrapeMsg(null)
     try {
-      const res = await scraperApi.trigger(competitor.id)
-      setScrapeMsg({ ok: true, text: `Scraped: ${fmt(res.price)}` })
-      const fresh = await analyticsApi.forCompetitor(competitor.id)
-      setAnalytics(fresh)
+      const result = await scraperApi.trigger(localComp.id)
+      setLocalComp(prev => ({ ...prev, last_price: result.price, last_scraped_at: new Date().toISOString() }))
     } catch (err) {
-      setScrapeMsg({ ok: false, text: err.message })
+      alert(err.message)
     } finally {
       setScraping(false)
-      setTimeout(() => setScrapeMsg(null), 4000)
     }
   }
 
   async function handleDelete(e) {
     e.stopPropagation()
-    if (!window.confirm(`Remove "${competitor.name}"?`)) return
+    if (!window.confirm(`Remove "${localComp.name || localComp.url}" as a competitor?`)) return
     try {
-      await competitorsApi.remove(competitor.id)
-      onDeleted(competitor.id)
+      await competitorsApi.remove(localComp.id)
+      onDeleted(localComp.id)
     } catch (err) {
       alert(err.message)
     }
   }
 
-  const trend = analytics?.trend_direction
-  const rec   = analytics?.recommendation
-
   return (
     <div
-      className="flex items-center gap-4 px-4 py-3 rounded-xl cursor-pointer hover:bg-slate-50 transition-colors group"
-      onClick={() => onNavigate(competitor.id)}
+      className="flex items-center gap-4 px-4 py-3 rounded-xl hover:bg-slate-50 cursor-pointer group transition-colors"
+      onClick={() => onNavigate(localComp.id)}
     >
       {/* Name + URL */}
       <div className="flex-1 min-w-0">
-        <p className="text-sm font-medium text-slate-800 truncate">{competitor.name || competitor.url}</p>
-        <p className="text-xs text-slate-400 truncate">{competitor.url}</p>
-        {scrapeMsg && (
-          <p className={`text-xs mt-0.5 ${scrapeMsg.ok ? 'text-emerald-600' : 'text-rose-500'}`}>
-            {scrapeMsg.text}
-          </p>
-        )}
+        <p className="text-sm font-medium text-slate-700 truncate">
+          {localComp.name || new URL(localComp.url).hostname}
+        </p>
+        <p className="text-xs text-slate-400 truncate">{localComp.url}</p>
       </div>
 
       {/* Last price */}
       <div className="text-right shrink-0">
         <p className="font-display font-semibold text-slate-900 text-sm">
-          {fmt(competitor.last_price)}
+          {fmt(localComp.last_price)}
         </p>
-        <p className="text-xs text-slate-400">{timeAgo(competitor.last_scraped_at)}</p>
+        <p className="text-xs text-slate-400">{timeAgo(localComp.last_scraped_at)}</p>
       </div>
 
       {/* Badges */}
@@ -419,6 +566,9 @@ export default function ProductDetail() {
           <span className="text-sm text-slate-400 font-medium">our current price</span>
         </div>
       </div>
+
+      {/* ── AI Suggested Price ────────────────────── */}
+      <SuggestedPricePanel productId={Number(id)} ourPrice={product.our_price} />
 
       {/* ── Competitors ─────────────────────────── */}
       <div className="card">
