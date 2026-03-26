@@ -23,6 +23,9 @@ class Settings(BaseSettings):
         "Chrome/123.0.0.0 Safari/537.36"
     )
 
+    # Serper
+    SERPER_API_KEY: str = ""
+
     class Config:
         env_file = ".env"
 
