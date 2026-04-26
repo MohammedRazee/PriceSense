@@ -43,8 +43,8 @@ from app.models.tracked_site import TrackedSite, DiscoveredProduct
 logger = logging.getLogger(__name__)
 
 # ── Caps ──────────────────────────────────────────────────────────────────────
-MAX_PRODUCTS = 500    # stop after this many unique products discovered
-MAX_PAGES    = 200    # max total page fetches (category + product pages)
+MAX_PRODUCTS = 100    # stop after this many unique products discovered
+MAX_PAGES    = 20    # max total page fetches (category + product pages)
 
 # ── Product card CSS patterns — tried in order, first match wins ──────────────
 PRODUCT_CARD_PATTERNS = [

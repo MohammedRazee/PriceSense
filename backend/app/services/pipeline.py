@@ -6,9 +6,13 @@ Chains Tier 1 → Tier 2 → Tier 3 in a single background task:
   1. Tier 1: Run site crawl (if not already done, or force re-crawl)
   2. Tier 2: Run competitor discovery for all discovered products
   3. Tier 3: For each new competitor —
-               a. Run discover_selector() using the product's raw_price_text as hint
+               a. Run discover_selector() using the best available price hint
                b. Save css_selector to the competitor record
                c. Scrape the competitor immediately
+
+Price hint priority in _build_price_hint_map:
+  1. DiscoveredProduct.raw_price_text (cleaned) — crawl-extracted price text
+  2. Product.our_price — fallback when raw_price_text is NULL (e.g. London Road)
 
 Tracks overall progress on TrackedSite.pipeline_status so the frontend
 can poll a single endpoint for the whole pipeline state.
@@ -149,7 +153,9 @@ async def _pipeline(site_id: int, db: Session) -> None:
         len(new_competitors), site_id
     )
 
-    # Build a lookup: product_id → cleaned price hint string
+    # Build a lookup: product_id → best available price hint string
+    # Falls back to our_price when raw_price_text is missing (e.g. sites
+    # where the crawler couldn't extract a price from listing pages)
     price_hint_map = _build_price_hint_map(site_id, db)
 
     scrape_success = 0
@@ -228,29 +234,32 @@ async def _pipeline(site_id: int, db: Session) -> None:
 
 def _build_price_hint_map(site_id: int, db: Session) -> dict[int, str]:
     """
-    Build a mapping of product_id → cleaned price hint string.
+    Build a mapping of product_id → best available price hint string.
 
-    Strategy:
-      1. Get all DiscoveredProducts for this site that have a raw_price_text.
-      2. For each, find the matching Product by name (ilike).
-      3. Strip currency symbol from raw_price_text, e.g. "£691.60" → "691.60"
-      4. Return {product.id: hint_string}
+    Priority:
+      1. DiscoveredProduct.raw_price_text (cleaned) — most accurate, extracted
+         directly from the seller's own listing page by the crawler.
+         e.g. "£691.60" → "691.60"
+      2. Product.our_price — fallback when raw_price_text is NULL.
+         This happens when the crawler found the product name but couldn't
+         extract a price (e.g. London Road Bathrooms where products are
+         categories at the listing level). Formatted to 2dp.
+         e.g. 691.6 → "691.60"
 
-    The cleaned hint is passed to discover_selector() which searches the
-    competitor page for an element whose text contains those digits.
+    The hint is passed to discover_selector() which searches the competitor
+    page for an element whose text contains those digits.
     """
+    # Get all discovered products for this site
     discovered = (
         db.query(DiscoveredProduct)
-        .filter(
-            DiscoveredProduct.site_id == site_id,
-            DiscoveredProduct.raw_price_text != None,  # noqa: E711
-        )
+        .filter(DiscoveredProduct.site_id == site_id)
         .all()
     )
 
     hint_map: dict[int, str] = {}
 
     for dp in discovered:
+        # Find the matching Product record
         product = (
             db.query(Product)
             .filter(Product.name.ilike(dp.name))
@@ -259,12 +268,39 @@ def _build_price_hint_map(site_id: int, db: Session) -> dict[int, str]:
         if not product:
             continue
 
-        # Strip everything except digits, commas, and decimal points
-        # "£691.60" → "691.60",  "£1,160.00" → "1,160.00"
-        cleaned = re.sub(r"[^\d.,]", "", dp.raw_price_text.strip())
-        if cleaned:
-            hint_map[product.id] = cleaned
+        hint: str | None = None
 
+        # Priority 1: raw_price_text from the crawl
+        if dp.raw_price_text:
+            cleaned = re.sub(r"[^\d.,]", "", dp.raw_price_text.strip())
+            if cleaned:
+                hint = cleaned
+                logger.debug(
+                    "Price hint for product %d from raw_price_text: '%s'",
+                    product.id, hint
+                )
+
+        # Priority 2: our_price from the Product record
+        if not hint and product.our_price and product.our_price > 0:
+            hint = f"{product.our_price:.2f}"
+            logger.debug(
+                "Price hint for product %d from our_price fallback: '%s'",
+                product.id, hint
+            )
+
+        if hint:
+            hint_map[product.id] = hint
+        else:
+            logger.warning(
+                "No price hint available for product %d ('%s') — "
+                "no raw_price_text and our_price is 0 or null",
+                product.id, product.name
+            )
+
+    logger.info(
+        "Built price hint map for site %d: %d/%d products have hints",
+        site_id, len(hint_map), len(discovered)
+    )
     return hint_map
 
 

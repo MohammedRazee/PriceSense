@@ -15,9 +15,19 @@ Flow:
   6. Return a ScrapeResult summary
 
 discover_selector(url, price_hint):
-  Fetches the page via Playwright and searches for an element whose text
-  contains the user-supplied price value. Returns the best CSS selector for
-  that element so it can be saved to competitor.css_selector.
+  Fetches the page via Playwright and finds the CSS selector for the primary
+  product price element using a two-strategy approach:
+
+  Strategy 1 — Structural heuristics (no price value needed):
+    Scans elements whose class names contain known "current price" signals
+    (price-now, current-price, sale-price, offer-price, etc.) while
+    rejecting known noise signals (was, rrp, old, compare, save, etc.).
+    Works on competitor pages without knowing their price in advance.
+
+  Strategy 2 — Price-hint value matching (fallback):
+    If Strategy 1 finds nothing, falls back to searching for an element
+    whose text contains the supplied price digits. Useful for manually-added
+    competitors where the user provides the exact price shown on the page.
 """
 
 import logging
@@ -158,13 +168,11 @@ async def _fetch_page(url: str, wait_ms: int = 2000) -> str:
     Raises:
         ScrapeError on navigation timeout, network errors, or browser failures.
     """
-    # Try HTTP/2 first, fall back to HTTP/1.1 if needed
     for disable_http2 in (False, True):
         result = await _fetch_page_attempt(url, wait_ms=wait_ms, disable_http2=disable_http2)
         if result is not None:
             return result
         if disable_http2:
-            # Both attempts failed
             break
         logger.info(f"HTTP/2 attempt failed for {url}, retrying with HTTP/2 disabled")
 
@@ -218,20 +226,15 @@ async def _fetch_page_attempt(url: str, wait_ms: int, disable_http2: bool) -> st
             )
 
             try:
-                # Try networkidle with a shorter timeout (15s max)
-                # Many sites never reach networkidle due to long-polling
                 networkidle_timeout = min(timeout_ms, 15000)
                 await page.goto(url, wait_until="networkidle", timeout=networkidle_timeout)
             except PlaywrightTimeout:
-                # Fall back to domcontentloaded — page DOM is ready even if
-                # network activity has not fully settled
                 await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
 
             await page.wait_for_timeout(wait_ms)
             html = await page.content()
             await browser.close()
 
-            # Detect HTTP/2 error pages (very short HTML with error text)
             if len(html) < 2000 and "ERR_HTTP2" in html:
                 return None
 
@@ -242,7 +245,7 @@ async def _fetch_page_attempt(url: str, wait_ms: int, disable_http2: bool) -> st
     except Exception as e:
         error_str = str(e)
         if "ERR_HTTP2" in error_str:
-            return None  # Signal caller to retry with HTTP/2 disabled
+            return None
         raise ScrapeError(f"Browser error fetching {url}: {e}")
 
 
@@ -280,15 +283,14 @@ def _extract_price(html: str, competitor: Competitor) -> tuple[float, str]:
 
 def _parse_price_string(raw: str) -> float | None:
     """
-    Parse a price string into a float, handling Indian/international formatting.
+    Parse a price string into a float, handling GBP/EU/Indian formatting.
 
     Handles:
-      - "7,989"       → 7989.0   (Indian thousands separator, no decimal)
-      - "7,989.00"    → 7989.0   (Indian thousands separator + decimal)
+      - "£83.00"      → 83.0
+      - "7,989.00"    → 7989.0   (thousands separator + decimal)
       - "1,23,456.00" → 123456.0 (Indian lakh formatting)
-      - "7.989,00"    → 7989.0   (European format — comma is decimal)
-      - "7989"        → 7989.0   (plain integer)
-      - "₹7,989.00"   → 7989.0   (with currency symbol)
+      - "7.989,00"    → 7989.0   (European format)
+      - "7989"        → 7989.0
 
     Returns None if the string cannot be parsed as a price.
     """
@@ -300,23 +302,18 @@ def _parse_price_string(raw: str) -> float | None:
         last_comma = cleaned.rfind(",")
         last_dot = cleaned.rfind(".")
         if last_dot > last_comma:
-            # e.g. "7,989.00" — dot is decimal, commas are thousands
             cleaned = cleaned.replace(",", "")
         else:
-            # e.g. "7.989,00" — comma is decimal, dots are thousands
             cleaned = cleaned.replace(".", "").replace(",", ".")
 
     elif "," in cleaned:
         parts = cleaned.split(",")
         last_part = parts[-1]
         if len(parts) > 2:
-            # Multiple commas — Indian lakh format e.g. "1,23,456"
             cleaned = cleaned.replace(",", "")
         elif len(last_part) == 3:
-            # "7,989" — thousands separator
             cleaned = cleaned.replace(",", "")
         else:
-            # "7,99" — decimal separator (European)
             cleaned = cleaned.replace(",", ".")
 
     try:
@@ -363,121 +360,46 @@ def _persist(db: Session, competitor: Competitor, price: float) -> None:
     db.refresh(competitor)
 
 
-async def discover_selector(url: str, price_hint: str) -> str:
-    """
-    Fetch a page via Playwright and find the CSS selector for the element
-    that contains the user-supplied price value.
+# ── Negative class-name signals ───────────────────────────────────────────────
+# Used by both Strategy 1 and Strategy 2 to reject was/RRP/old price elements
+# that happen to contain a £ symbol or matching digits.
 
-    Uses a longer wait (4s) to give JS-heavy sites time to render prices.
+_PRICE_NEGATIVE_SIGNALS = {
+    "was", "rrp", "original", "old", "before",
+    "compare", "compare-at", "compare_at", "compareat",
+    "regular", "list", "msrp", "strikethrough", "strike",
+    "crossed", "save", "saving", "discount-amount",
+    "price-was", "price_was", "price-old", "price_old",
+    "price-rrp", "price_rrp", "price-compare", "price_compare",
+    "price-original", "price_original",
+    "product-price-was", "product_price_was",
+    "product-details-price-was", "product_details_price_was",
+    "product-details-price-rrp", "product_details_price_rrp",
+}
 
-    Args:
-        url:        The product page URL to fetch.
-        price_hint: The price the user sees, e.g. "6,999" or "7,994.00".
-
-    Returns:
-        A CSS selector string, e.g. "div.Nx9bqj" or "span._30jeq3".
-
-    Raises:
-        ScrapeError: if the page can't be fetched or no matching element found.
-    """
-    html = await _fetch_page(url, wait_ms=4000)
-    soup = BeautifulSoup(html, "html.parser")
-
-    hint_clean = price_hint.strip()
-    hint_digits = re.sub(r"[^\d]", "", hint_clean)
-    hint_digits_nodecimal = re.sub(r"[^\d]", "", re.sub(r"\.\d+$", "", hint_clean))
-
-    if not hint_digits:
-        raise ScrapeError("Price hint contains no numeric digits")
-
-    candidates = []
-    all_elements = soup.find_all(True)
-    total_elements = len(all_elements)
-
-    for idx, element in enumerate(all_elements):
-        if element.name in ("script", "style", "meta", "head", "html", "body", "noscript"):
-            continue
-
-        text = element.get_text(strip=True)
-        if not text:
-            continue
-
-        text_digits = re.sub(r"[^\d]", "", text)
-
-        matched = False
-        if hint_digits and hint_digits in text_digits:
-            matched = True
-        if not matched and hint_digits_nodecimal and hint_digits_nodecimal in text_digits:
-            matched = True
-        if not matched:
-            continue
-
-        # Skip elements whose parsed price is zero or None
-        parsed = _parse_price_string(text)
-        if parsed is None or parsed == 0.0:
-            continue
-
-        # ── Noise filter: skip elements inside known non-primary sections ──────
-        # Walk up ancestors and check for class/id names that indicate
-        # related products, recommendations, basket summaries, RRP strikethroughs
-        if _is_in_noise_section(element):
-            logger.debug("discover_selector: skipping noise-section element: %s", text[:40])
-            continue
-
-        # ── Skip strikethrough/was-price elements ─────────────────────────────
-        if _is_strikethrough_price(element):
-            logger.debug("discover_selector: skipping strikethrough element: %s", text[:40])
-            continue
-
-        child_count = len(list(element.children))
-        text_length = len(text)
-
-        selector = _build_selector(element, soup)
-        is_unique = len(soup.select(selector)) == 1
-
-        # Position score: elements appearing earlier in the DOM are more likely
-        # to be the primary product price (0.0 = first, 1.0 = last)
-        position_score = idx / max(total_elements, 1)
-
-        # Score tuple — lower is better:
-        # 1. non-unique selector (True > False)
-        # 2. position in DOM (earlier = lower score = better)
-        # 3. child count (fewer children = more leaf-like = better)
-        # 4. text length (shorter = more price-specific)
-        candidates.append((not is_unique, position_score, child_count, text_length, element, selector))
-
-    if not candidates:
-        raise ScrapeError(
-            f"Could not find any element containing '{price_hint}' on the page. "
-            "Double-check the price matches exactly what is shown, without currency symbols."
-        )
-
-    candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
-    selector = candidates[0][5]
-    logger.info("discover_selector: found '%s' for price hint '%s' on %s", selector, price_hint, url)
-    return selector
-
-
-# CSS class/id fragments that indicate noise sections on product pages.
-# Elements inside ancestors with these strings in class or id are skipped.
+# Noise section signals — ancestors with these class/id fragments are skipped
 _NOISE_SECTION_SIGNALS = {
-    # Related / recommended product carousels
     "related", "recommended", "recommendation", "similar", "also-viewed",
-    "also_viewed", "also-bought", "upsell", "upsell", "cross-sell", "crosssell",
+    "also_viewed", "also-bought", "upsell", "cross-sell", "crosssell",
     "carousel", "slider", "recently-viewed", "recently_viewed",
     "people-also", "customers-also", "you-may-also", "you_may",
     "viewed-products", "product-suggestions", "suggested-products",
-    # Basket / cart summaries
     "basket-summary", "cart-summary", "order-summary", "mini-cart",
     "minicart", "mini_cart", "cart-total", "basket-total",
-    # Footer / header noise
     "site-footer", "site-header", "page-footer", "page-header",
     "footer-", "header-",
-    # Breadcrumb / navigation price mentions
     "breadcrumb", "navigation", "nav-",
-    # Klarna / payment instalments
     "klarna", "clearpay", "laybuy", "afterpay", "paybright",
     "instalment", "installment", "payment-option",
+}
+
+# Strikethrough/was-price class signals
+_STRIKETHROUGH_SIGNALS = {
+    "was", "rrp", "original", "old-price", "old_price", "price-old",
+    "price-was", "price_was", "compare", "compare-at", "compare_at",
+    "before", "before-price", "regular-price", "regular_price",
+    "list-price", "list_price", "crossed", "strike", "strikethrough",
+    "price-rrp", "price_rrp", "save", "saving",
 }
 
 
@@ -490,12 +412,10 @@ def _is_in_noise_section(element) -> bool:
     for _ in range(8):
         if ancestor is None or ancestor.name in ("html", "body", None):
             break
-        # Check id
         el_id = (ancestor.get("id") or "").lower()
         for signal in _NOISE_SECTION_SIGNALS:
             if signal in el_id:
                 return True
-        # Check classes
         for cls in ancestor.get("class", []):
             cls_lower = cls.lower()
             for signal in _NOISE_SECTION_SIGNALS:
@@ -509,87 +429,362 @@ def _is_strikethrough_price(element) -> bool:
     """
     Return True if the element itself or its immediate parent looks like
     a strikethrough / was-price / RRP element.
-
-    Checks tag name (s, del, strike) and common class name patterns.
     """
-    # Strikethrough HTML tags
     if element.name in ("s", "del", "strike"):
         return True
     if element.parent and element.parent.name in ("s", "del", "strike"):
         return True
-
-    # Class-based was/rrp/original price signals
-    price_noise_classes = {
-        "was", "rrp", "original", "old-price", "old_price", "price-old",
-        "price-was", "price_was", "compare", "compare-at", "compare_at",
-        "before", "before-price", "regular-price", "regular_price",
-        "list-price", "list_price", "crossed", "strike", "strikethrough",
-        "price-rrp", "price_rrp", "save", "saving",
-    }
 
     for el in (element, element.parent):
         if el is None:
             continue
         for cls in el.get("class", []):
             cls_lower = cls.lower()
-            for signal in price_noise_classes:
+            for signal in _STRIKETHROUGH_SIGNALS:
                 if signal in cls_lower:
                     return True
     return False
 
 
+def _has_negative_price_signal(element) -> bool:
+    """
+    Return True if the element has any class fragment that matches a known
+    'was/RRP/noise' price signal.
+    """
+    for cls in [c.lower() for c in element.get("class", [])]:
+        for signal in _PRICE_NEGATIVE_SIGNALS:
+            if signal in cls:
+                return True
+    return False
+
+
+def _children_have_negative_signal(element) -> bool:
+    """
+    Return True if any direct child element has a negative price class signal.
+
+    Catches wrapper elements like puffinbathrooms' span.product__price-wrap
+    which itself has no negative class but wraps a span.product__price--compare
+    child. Without this check the wrapper passes all filters but only contains
+    a compare/RRP price.
+    """
+    for child in element.children:
+        if not hasattr(child, "get"):
+            continue  # NavigableString — skip
+        for cls in [c.lower() for c in child.get("class", [])]:
+            for signal in _PRICE_NEGATIVE_SIGNALS:
+                if signal in cls:
+                    return True
+    return False
+
 def _build_selector(element, soup: BeautifulSoup = None) -> str:
     """
     Build the most specific CSS selector for a BeautifulSoup element.
 
-    Strategy:
-      1. Try tag + each class individually — use if unique on page
-      2. Try tag + all classes combined — use if unique
-      3. Walk up ancestors (up to 4 levels) and try scoping:
-         ancestor_tag.ancestor_class element_tag.element_class
-      4. Fall back to tag + first class
-
-    The uniqueness check prevents returning selectors like span.money that
-    match multiple elements with different values across the page.
+    Strategy order (first unique match wins):
+      1. Element's own id → #element-id
+      2. tag + each class individually → span.price-now
+      3. tag + all classes combined → span.price-now.price--active
+      4. Walk ancestors (6 levels):
+         a. Ancestor id → #ancestor-id tag.class
+         b. Ancestor tag + each class → div.product__price tag.class
+         c. Ancestor tag alone → div tag.class
+      5. Fall back to tag + first class (non-unique, caller handles)
     """
     tag = element.name
     classes = element.get("class", [])
 
+    if soup is None:
+        return f"{tag}.{classes[0]}" if classes else tag
+
+    # Strategy 1: element's own id
+    el_id = element.get("id")
+    if el_id:
+        selector = f"#{el_id}"
+        if len(soup.select(selector)) == 1:
+            return selector
+
     if not classes:
         return tag
 
-    if soup is not None:
-        # Strategy 1: try each class individually
-        for cls in classes:
-            selector = f"{tag}.{cls}"
+    # Strategy 2: tag + each class individually
+    for cls in classes:
+        selector = f"{tag}.{cls}"
+        if len(soup.select(selector)) == 1:
+            return selector
+
+    # Strategy 3: tag + all classes combined
+    if len(classes) > 1:
+        combined = ".".join(classes)
+        selector = f"{tag}.{combined}"
+        if len(soup.select(selector)) == 1:
+            return selector
+
+    # Strategy 4: walk ancestors and scope
+    base = f"{tag}.{classes[0]}"
+    ancestor = element.parent
+    for _ in range(6):
+        if ancestor is None or ancestor.name in ("html", "body", None):
+            break
+        anc_tag = ancestor.name
+        anc_classes = ancestor.get("class", [])
+
+        # 4a: ancestor id
+        anc_id = ancestor.get("id")
+        if anc_id:
+            selector = f"#{anc_id} {base}"
             if len(soup.select(selector)) == 1:
                 return selector
 
-        # Strategy 2: combine all classes
-        if len(classes) > 1:
-            combined = ".".join(classes)
-            selector = f"{tag}.{combined}"
+        # 4b: ancestor tag + each class
+        for acls in anc_classes:
+            selector = f"{anc_tag}.{acls} {base}"
             if len(soup.select(selector)) == 1:
                 return selector
 
-        # Strategy 3: walk up ancestors and scope
-        base = f"{tag}.{classes[0]}"
-        ancestor = element.parent
-        for _ in range(4):
-            if ancestor is None or ancestor.name in ("html", "body", None):
-                break
-            anc_tag = ancestor.name
-            anc_classes = ancestor.get("class", [])
-            # Try ancestor tag alone
-            selector = f"{anc_tag} {base}"
-            if len(soup.select(selector)) == 1:
-                return selector
-            # Try ancestor tag + each class
-            for acls in anc_classes:
-                selector = f"{anc_tag}.{acls} {base}"
-                if len(soup.select(selector)) == 1:
-                    return selector
-            ancestor = ancestor.parent
+        # 4c: ancestor tag alone
+        selector = f"{anc_tag} {base}"
+        if len(soup.select(selector)) == 1:
+            return selector
 
-    # Fall back to first class
+        ancestor = ancestor.parent
+
+    # Strategy 5: non-unique fallback — caller scores on uniqueness
     return f"{tag}.{classes[0]}"
+
+
+async def discover_selector(url: str, price_hint: str = "") -> str:
+    """
+    Fetch a page and find the CSS selector for the primary product price element.
+
+    Uses two strategies in order:
+
+    Strategy 1 — GBP content + structural heuristics (preferred):
+      Finds ALL elements whose text starts with '£' and parses to a valid
+      non-zero price. Does not rely on class names at all — works on any
+      UK retail site regardless of CSS framework (Tailwind, Styled Components,
+      custom, minified, etc.).
+
+      Filters out:
+        - Noise sections (related products, cart, footer, etc.)
+        - Strikethrough / was / RRP elements (by tag or class)
+        - Elements with negative class-name signals (was, rrp, old, compare)
+        - Container elements (too many children — prefer leaf nodes)
+        - Text too long to be a standalone price (>30 chars)
+
+      Scores candidates by:
+        1. Uniqueness of selector (unique = preferred)
+        2. Position in DOM (earlier = preferred — primary price comes first)
+        3. Child count (fewer = more leaf-like = preferred)
+        4. Text length (shorter = more price-specific)
+
+    Strategy 2 — Price-hint value matching (fallback):
+      If Strategy 1 finds nothing (e.g. price rendered entirely client-side
+      after JS execution, or no £ symbol used), falls back to searching for
+      an element whose text contains the supplied price digits.
+
+    Args:
+        url:        The product page URL to fetch.
+        price_hint: Optional price string e.g. "83.00". Used only as fallback.
+
+    Returns:
+        A CSS selector string, e.g. "span.f-22" or "h2.TradePriceBlock__PriceMain".
+
+    Raises:
+        ScrapeError: if the page can't be fetched or no price element found.
+    """
+    html = await _fetch_page(url, wait_ms=4000)
+    soup = BeautifulSoup(html, "html.parser")
+    all_elements = soup.find_all(True)
+    total_elements = len(all_elements)
+
+    # ── Strategy 1: GBP content + structural heuristics ──────────────────────
+    logger.info("discover_selector [S1]: scanning for £ price elements on %s", url)
+
+    s1_candidates = []
+
+    for idx, element in enumerate(all_elements):
+        if element.name in ("script", "style", "meta", "head", "html", "body", "noscript"):
+            continue
+
+        full_text = element.get_text(strip=True)
+        if not full_text:
+            continue
+
+        # Must contain a £ symbol — this is a UK price scraper
+        if "£" not in full_text:
+            continue
+
+        # Reject price summary containers — these have multiple £ symbols,
+        # or contain aggregator words like RRP, From, Save, % which indicate
+        # the element wraps several price components rather than being a
+        # single price. e.g. "RRP£588save25%From£439.99" on drench.co.uk
+        if full_text.count("£") > 1:
+            logger.debug("discover_selector [S1]: skipping multi-£ container: '%s'", full_text[:60])
+            continue
+        if any(word in full_text.lower() for word in ("from ", "rrp", "save", "was ")):
+            logger.debug("discover_selector [S1]: skipping price-summary container: '%s'", full_text[:60])
+            continue
+        if "%" in full_text:
+            logger.debug("discover_selector [S1]: skipping %%- container: '%s'", full_text[:60])
+            continue
+
+        # Text must be short enough to be a standalone price
+        if len(full_text) > 30:
+            continue
+
+        # Must parse to a valid non-zero price
+        parsed = _parse_price_string(full_text)
+        if parsed is None or parsed <= 0:
+            continue
+
+        # Skip noise sections (related products, cart, footer, etc.)
+        if _is_in_noise_section(element):
+            logger.debug("discover_selector [S1]: skipping noise section: '%s'", full_text)
+            continue
+
+        # Skip strikethrough / was-price elements (tag-based check)
+        if _is_strikethrough_price(element):
+            logger.debug("discover_selector [S1]: skipping strikethrough: '%s'", full_text)
+            continue
+
+        # Skip elements whose own class names signal was/rrp/old prices
+        if _has_negative_price_signal(element):
+            logger.debug("discover_selector [S1]: skipping negative class signal: '%s'", full_text)
+            continue
+
+        # Skip wrapper elements whose direct children carry negative signals.
+        # e.g. puffinbathrooms: span.product__price-wrap contains a child
+        # span.product__price--compare — the wrapper passes our class check
+        # but it only wraps a compare/RRP price.
+        if _children_have_negative_signal(element):
+            logger.debug("discover_selector [S1]: skipping wrapper over negative child: '%s'", full_text)
+            continue
+
+        # Build selector and check uniqueness
+        selector = _build_selector(element, soup)
+
+        # Skip selectors with characters that break CSS parsing (e.g. Tailwind
+        # pseudo-class colons in class names like "hover:bg-textGrey")
+        if _selector_is_parseable(selector, soup):
+            is_unique = len(soup.select(selector)) == 1
+        else:
+            logger.debug(
+                "discover_selector [S1]: skipping unparseable selector '%s'", selector
+            )
+            continue
+
+        position_score = idx / max(total_elements, 1)
+        child_count = len(list(element.children))
+        text_length = len(full_text)
+
+        s1_candidates.append((
+            not is_unique,      # prefer unique selectors
+            position_score,     # prefer earlier in DOM
+            child_count,        # prefer leaf nodes
+            text_length,        # prefer shorter text
+            element,
+            selector,
+        ))
+        logger.debug(
+            "discover_selector [S1]: candidate %s → '%s' price=%.2f unique=%s",
+            selector, full_text, parsed, is_unique
+        )
+
+    if s1_candidates:
+        s1_candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+        selector = s1_candidates[0][5]
+        logger.info("discover_selector [S1]: found '%s' on %s", selector, url)
+        return selector
+
+    logger.info(
+        "discover_selector [S1]: no £ price candidates found on %s — "
+        "falling back to price-hint matching", url
+    )
+
+    # ── Strategy 2: Price-hint value matching (fallback) ──────────────────────
+    if not price_hint or not price_hint.strip():
+        raise ScrapeError(
+            f"No price element found on {url}. The price may be rendered "
+            "dynamically after page load, or the page may be blocking scraping."
+        )
+
+    hint_clean = price_hint.strip()
+    hint_digits = re.sub(r"[^\d]", "", hint_clean)
+    hint_digits_nodecimal = re.sub(r"[^\d]", "", re.sub(r"\.\d+$", "", hint_clean))
+
+    if not hint_digits:
+        raise ScrapeError("Price hint contains no numeric digits")
+
+    logger.info("discover_selector [S2]: searching for hint '%s' on %s", price_hint, url)
+
+    s2_candidates = []
+
+    for idx, element in enumerate(all_elements):
+        if element.name in ("script", "style", "meta", "head", "html", "body", "noscript"):
+            continue
+
+        text = element.get_text(strip=True)
+        if not text:
+            continue
+
+        text_digits = re.sub(r"[^\d]", "", text)
+        matched = (hint_digits and hint_digits in text_digits) or \
+                  (hint_digits_nodecimal and hint_digits_nodecimal in text_digits)
+        if not matched:
+            continue
+
+        parsed = _parse_price_string(text)
+        if parsed is None or parsed == 0.0:
+            continue
+
+        if _is_in_noise_section(element):
+            continue
+        if _is_strikethrough_price(element):
+            continue
+        if _has_negative_price_signal(element):
+            continue
+
+        selector = _build_selector(element, soup)
+        if not _selector_is_parseable(selector, soup):
+            continue
+
+        is_unique = len(soup.select(selector)) == 1
+        position_score = idx / max(total_elements, 1)
+        child_count = len(list(element.children))
+        text_length = len(text)
+
+        s2_candidates.append((
+            not is_unique, position_score, child_count, text_length,
+            element, selector
+        ))
+
+    if not s2_candidates:
+        raise ScrapeError(
+            f"Could not find any price element on {url}. "
+            "The price may be rendered dynamically after page load, "
+            "or the page may be blocking scraping."
+        )
+
+    s2_candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+    selector = s2_candidates[0][5]
+    logger.info(
+        "discover_selector [S2]: found '%s' for hint '%s' on %s",
+        selector, price_hint, url
+    )
+    return selector
+
+
+def _selector_is_parseable(selector: str, soup: BeautifulSoup) -> bool:
+    """
+    Return True if the selector can be safely passed to soup.select() without
+    raising a CSS parse error.
+
+    Tailwind utility classes use colons (e.g. 'hover:bg-textGrey') which
+    BeautifulSoup's CSS parser misreads as pseudo-classes and raises an error.
+    We catch the exception here rather than letting it crash the caller.
+    """
+    try:
+        soup.select(selector)
+        return True
+    except Exception:
+        return False
