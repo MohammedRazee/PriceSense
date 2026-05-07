@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import String, Float, DateTime, ForeignKey, Text
+from sqlalchemy import String, Float, DateTime, ForeignKey, Integer, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.session import Base
@@ -24,7 +24,18 @@ class Product(Base):
 
     # Foreign keys
     owner_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    # Nullable — products created manually have no site; crawled/synced products link to their site
+    site_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("tracked_sites.id", ondelete="SET NULL"), nullable=True
+    )
 
     # Relationships
     owner: Mapped["User"] = relationship(back_populates="products")  # noqa: F821
-    competitors: Mapped[list["Competitor"]] = relationship(back_populates="product", cascade="all, delete-orphan")  # noqa: F821
+    site: Mapped["TrackedSite | None"] = relationship(back_populates="products")  # noqa: F821
+    competitors: Mapped[list["Competitor"]] = relationship(  # noqa: F821
+        back_populates="product", cascade="all, delete-orphan"
+    )
+    tags: Mapped[list["Tag"]] = relationship(  # noqa: F821
+        secondary="product_tags",
+        back_populates="products",
+    )

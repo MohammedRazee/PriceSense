@@ -1,0 +1,36 @@
+{
+  "family": "pricesense-frontend",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "256",
+  "memory": "512",
+  "executionRoleArn": "arn:aws:iam::893097419734:role/pricesenseEcsTaskExecutionRole",
+  "taskRoleArn": "arn:aws:iam::893097419734:role/pricesenseEcsTaskExecutionRole",
+  "containerDefinitions": [
+    {
+      "name": "pricesense-frontend",
+      "image": "893097419734.dkr.ecr.ap-south-2.amazonaws.com/pricesense-frontend:latest",
+      "portMappings": [
+        {
+          "containerPort": 5173,
+          "protocol": "tcp"
+        }
+      ],
+      "essential": true,
+      "environment": [
+        {
+          "name": "VITE_API_BASE_URL",
+          "value": ""
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/pricesense-frontend",
+          "awslogs-region": "ap-south-2",
+          "awslogs-stream-prefix": "ecs"
+        }
+      }
+    }
+  ]
+}

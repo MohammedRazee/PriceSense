@@ -4,13 +4,13 @@ import { useAuth } from './context/AuthContext'
 import Login            from './pages/Login'
 import Register         from './pages/Register'
 import Dashboard        from './pages/Dashboard'
+import StoreDetail      from './pages/StoreDetail'
 import ProductDetail    from './pages/ProductDetail'
 import CompetitorDetail from './pages/CompetitorDetail'
 import Sites            from './pages/Sites'
 import AppLayout        from './components/AppLayout'
 import Spinner          from './components/Spinner'
 
-// Redirects unauthenticated users to /login
 function ProtectedRoute({ children }) {
   const { token, loading } = useAuth()
   if (loading) return <Spinner fullPage />
@@ -18,7 +18,6 @@ function ProtectedRoute({ children }) {
   return children
 }
 
-// Redirects already-logged-in users away from auth pages
 function PublicRoute({ children }) {
   const { token, loading } = useAuth()
   if (loading) return <Spinner fullPage />
@@ -35,10 +34,11 @@ export default function App() {
 
       {/* Protected — wrapped in shared sidebar layout */}
       <Route path="/" element={<ProtectedRoute><AppLayout /></ProtectedRoute>}>
-        <Route index                   element={<Dashboard />} />
-        <Route path="products/:id"     element={<ProductDetail />} />
-        <Route path="competitors/:id"  element={<CompetitorDetail />} />
-        <Route path="sites"            element={<Sites />} />
+        <Route index                        element={<Dashboard />} />
+        <Route path="stores/:siteId"        element={<StoreDetail />} />
+        <Route path="products/:id"          element={<ProductDetail />} />
+        <Route path="competitors/:id"       element={<CompetitorDetail />} />
+        <Route path="sites"                 element={<Sites />} />
       </Route>
 
       {/* Catch-all */}

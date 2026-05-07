@@ -21,14 +21,14 @@ class DiscoveredProductRead(BaseModel):
 # ── TrackedSite ───────────────────────────────────────────────────────────────
 
 class TrackedSiteCreate(BaseModel):
-    url: str          # plain str — HttpUrl validation is too strict for varied inputs
     name: str
+    url: Optional[str] = None   # Optional — stores without a website are valid
 
 
 class TrackedSiteRead(BaseModel):
     id: int
     user_id: int
-    url: str
+    url: Optional[str] = None   # Nullable — stores may not have a website URL
     name: str
     crawl_status: str
     last_crawled_at: Optional[datetime] = None

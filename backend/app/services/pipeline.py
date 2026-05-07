@@ -4,7 +4,9 @@ services/pipeline.py — Full Autonomous Pipeline
 Chains Tier 1 → Tier 2 → Tier 3 in a single background task:
 
   1. Tier 1: Run site crawl (if not already done, or force re-crawl)
-  2. Tier 2: Run competitor discovery for all discovered products
+     → Auto-promote all DiscoveredProducts to Product records immediately
+       after crawl completes. Tags from breadcrumbs are applied here.
+  2. Tier 2: Run competitor discovery for all products linked to this site
   3. Tier 3: For each new competitor —
                a. Run discover_selector() using the product's raw_price_text as hint
                b. Save css_selector to the competitor record
@@ -98,6 +100,11 @@ async def _pipeline(site_id: int, db: Session) -> None:
         logger.info(
             "Pipeline [T1]: skipped — site %d already crawled successfully.", site_id
         )
+
+    # ── Auto-promote DiscoveredProducts → Products ────────────────────────────
+    # Runs immediately after T1 regardless of whether we just crawled or
+    # skipped. Idempotent — products already linked to this site are skipped.
+    _promote_discovered_products(site_id, db)
 
     # ── Tier 2 — Competitor Discovery ─────────────────────────────────────────
     logger.info("Pipeline [T2]: starting discovery for site %d", site_id)
@@ -226,18 +233,104 @@ async def _pipeline(site_id: int, db: Session) -> None:
     logger.info("Pipeline complete for site %d", site_id)
 
 
+# ── Auto-promotion: DiscoveredProduct → Product ───────────────────────────────
+
+def _promote_discovered_products(site_id: int, db: Session) -> None:
+    """
+    Promote every DiscoveredProduct for this site to a full Product record.
+
+    Rules:
+    - Skip if a Product with the same name (case-insensitive) already exists
+      for this site — idempotent, safe to call multiple times.
+    - Set site_id on the new Product so it's linked back to the TrackedSite.
+    - Parse tags_raw (pipe-separated) and attach Tag records via product_tags.
+    - owner_id is taken from the site's user_id.
+
+    Merchant-facing Products page shows these immediately after T1 completes.
+    DiscoveredProduct records remain as the crawler's working table and are
+    cleared at the start of the next crawl.
+    """
+    from app.models.tag import Tag
+
+    site = db.query(TrackedSite).filter(TrackedSite.id == site_id).first()
+    if not site:
+        return
+
+    discovered = (
+        db.query(DiscoveredProduct)
+        .filter(DiscoveredProduct.site_id == site_id)
+        .all()
+    )
+
+    if not discovered:
+        logger.info("Pipeline [promote]: no DiscoveredProducts for site %d", site_id)
+        return
+
+    # Build a set of existing product names for this site (lowercase) to
+    # avoid creating duplicates on re-runs.
+    existing_names: set[str] = {
+        p.name.lower()
+        for p in db.query(Product.name).filter(Product.site_id == site_id).all()
+    }
+
+    promoted = 0
+    skipped = 0
+
+    for dp in discovered:
+        name = dp.name.strip()
+        if not name or name.lower() in existing_names:
+            skipped += 1
+            continue
+
+        # Create the Product — our_price from the discovered price (may be None)
+        product = Product(
+            name=name,
+            our_price=dp.price or 0.0,
+            owner_id=site.user_id,
+            site_id=site_id,
+        )
+        db.add(product)
+        db.flush()  # get product.id before attaching tags
+
+        # Parse and attach tags
+        if dp.tags_raw:
+            tag_names = [t.strip() for t in dp.tags_raw.split("|") if t.strip()]
+            for tag_name in tag_names:
+                tag = db.query(Tag).filter(Tag.name == tag_name).first()
+                if not tag:
+                    tag = Tag(name=tag_name)
+                    db.add(tag)
+                    db.flush()
+                if tag not in product.tags:
+                    product.tags.append(tag)
+
+        existing_names.add(name.lower())
+        promoted += 1
+
+    try:
+        db.commit()
+    except Exception as e:
+        logger.error("Pipeline [promote]: commit failed for site %d: %s", site_id, e)
+        db.rollback()
+        return
+
+    logger.info(
+        "Pipeline [promote]: site %d — %d products promoted, %d skipped (already exist)",
+        site_id, promoted, skipped,
+    )
+
+
+# ── Price hint map ────────────────────────────────────────────────────────────
+
 def _build_price_hint_map(site_id: int, db: Session) -> dict[int, str]:
     """
     Build a mapping of product_id → cleaned price hint string.
 
-    Strategy:
-      1. Get all DiscoveredProducts for this site that have a raw_price_text.
-      2. For each, find the matching Product by name (ilike).
-      3. Strip currency symbol from raw_price_text, e.g. "£691.60" → "691.60"
-      4. Return {product.id: hint_string}
+    After auto-promotion, Products are linked to the site via site_id.
+    We match DiscoveredProduct → Product by name (ilike) to get the
+    raw_price_text, then strip the currency symbol.
 
-    The cleaned hint is passed to discover_selector() which searches the
-    competitor page for an element whose text contains those digits.
+    e.g. "£691.60" → "691.60"
     """
     discovered = (
         db.query(DiscoveredProduct)
@@ -253,9 +346,15 @@ def _build_price_hint_map(site_id: int, db: Session) -> dict[int, str]:
     for dp in discovered:
         product = (
             db.query(Product)
-            .filter(Product.name.ilike(dp.name))
+            .filter(
+                Product.site_id == site_id,
+                Product.name.ilike(dp.name),
+            )
             .first()
         )
+        if not product:
+            # Fallback: match by name without site_id constraint (Shopify-synced products)
+            product = db.query(Product).filter(Product.name.ilike(dp.name)).first()
         if not product:
             continue
 

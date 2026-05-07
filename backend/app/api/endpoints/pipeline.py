@@ -39,16 +39,6 @@ async def trigger_pipeline(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """
-    Start the full autonomous pipeline for a site:
-      Tier 1 (crawl) → Tier 2 (competitor discovery) → Tier 3 (initial scrape)
-
-    Returns 202 immediately. Poll GET /sites/{id}/pipeline-status for progress.
-
-    Guards:
-    - Site must belong to current user.
-    - Pipeline must not already be running.
-    """
     site = (
         db.query(TrackedSite)
         .filter(
@@ -67,7 +57,6 @@ async def trigger_pipeline(
             detail="Pipeline is already running for this site.",
         )
 
-    # run_full_pipeline opens its own DB session — safe to pass site_id only
     background_tasks.add_task(run_full_pipeline, site_id)
 
     logger.info(
@@ -93,7 +82,7 @@ def get_pipeline_status(
 ):
     """
     Returns the full pipeline state for a site.
-    Frontend polls this every few seconds while pipeline_status == "running".
+    Products are now linked by site_id — no name-matching needed.
     """
     site = (
         db.query(TrackedSite)
@@ -107,52 +96,46 @@ def get_pipeline_status(
     if not site:
         raise HTTPException(status_code=404, detail="Site not found.")
 
-    # Tier 1 — discovered products
+    # Tier 1 — discovered products (crawler working table)
     discovered_count = (
         db.query(DiscoveredProduct)
         .filter(DiscoveredProduct.site_id == site_id)
         .count()
     )
 
-    # Tier 2 — matched products + competitor count
-    discovered_names = [
-        dp.name for dp in
-        db.query(DiscoveredProduct.name)
-        .filter(DiscoveredProduct.site_id == site_id)
-        .all()
-    ]
-
-    if discovered_names:
-        matched_products = (
-            db.query(Product)
-            .filter(
-                Product.name.in_(discovered_names),
-                Product.owner_id == current_user.id,
-            )
-            .all()
+    # Tier 1 promotion — products promoted from this site
+    promoted_products = (
+        db.query(Product)
+        .filter(
+            Product.site_id == site_id,
+            Product.owner_id == current_user.id,
         )
-        matched_ids = [p.id for p in matched_products]
+        .all()
+    )
+    matched_product_count = len(promoted_products)
+    product_ids = [p.id for p in promoted_products]
+
+    # Tier 2 — competitors discovered for promoted products
+    competitor_count = 0
+    scrape_triggered = False
+
+    if product_ids:
         competitor_count = (
             db.query(Competitor)
-            .filter(Competitor.product_id.in_(matched_ids))
+            .filter(Competitor.product_id.in_(product_ids))
             .count()
-        ) if matched_ids else 0
-        matched_product_count = len(matched_products)
-    else:
-        matched_product_count = 0
-        competitor_count = 0
+        )
 
-    # Tier 3 — has any competitor been scraped yet?
-    scrape_triggered = False
-    if competitor_count > 0:
-        scrape_triggered = (
-            db.query(Competitor)
-            .filter(
-                Competitor.product_id.in_(matched_ids if discovered_names else []),
-                Competitor.last_scraped_at != None,  # noqa: E711
-            )
-            .count()
-        ) > 0
+        # Tier 3 — has any competitor been scraped yet?
+        if competitor_count > 0:
+            scrape_triggered = (
+                db.query(Competitor)
+                .filter(
+                    Competitor.product_id.in_(product_ids),
+                    Competitor.last_scraped_at != None,  # noqa: E711
+                )
+                .count()
+            ) > 0
 
     return PipelineStatusResponse(
         site_id=site.id,
@@ -178,12 +161,6 @@ def get_suggested_price(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """
-    Aggregate AI analysis across all active competitors for this product.
-    Returns a single suggested price + market summary.
-
-    Ownership check: product must belong to current user (owner_id).
-    """
     product = (
         db.query(Product)
         .filter(

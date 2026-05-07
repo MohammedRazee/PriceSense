@@ -1,0 +1,79 @@
+{
+    "family": "pricesense-api",
+    "taskRoleArn": "arn:aws:iam::893097419734:role/pricesenseEcsTaskExecutionRole",
+    "executionRoleArn": "arn:aws:iam::893097419734:role/pricesenseEcsTaskExecutionRole",
+    "networkMode": "awsvpc",
+    "requiresCompatibilities": ["FARGATE"],
+    "cpu": "512",
+    "memory": "1024",
+    "containerDefinitions": [
+        {
+            "name": "pricesense-api",
+            "image": "893097419734.dkr.ecr.ap-south-2.amazonaws.com/pricesense-api:latest",
+            "cpu": 0,
+            "portMappings": [
+                {
+                    "containerPort": 8000,
+                    "hostPort": 8000,
+                    "protocol": "tcp"
+                }
+            ],
+            "essential": true,
+            "environment": [
+                {
+                    "name": "ACCESS_TOKEN_EXPIRE_MINUTES",
+                    "value": "60"
+                },
+                {
+                    "name": "SCRAPE_INTERVAL_MINUTES",
+                    "value": "60"
+                },
+                {
+                    "name": "ENVIRONMENT",
+                    "value": "production"
+                },
+                {
+                    "name": "SCRAPE_REQUEST_TIMEOUT",
+                    "value": "30"
+                },
+                {
+                    "name": "APP_URL",
+                    "value": "http://pricesense-alb-1732027809.ap-south-2.elb.amazonaws.com"
+                }
+            ],
+            "secrets": [
+                {
+                    "name": "DATABASE_URL",
+                    "valueFrom": "arn:aws:secretsmanager:ap-south-2:893097419734:secret:pricesense/database-url-rZ8rJ0"
+                },
+                {
+                    "name": "SECRET_KEY",
+                    "valueFrom": "arn:aws:secretsmanager:ap-south-2:893097419734:secret:pricesense/secret-key"
+                },
+                {
+                    "name": "SERPER_API_KEY",
+                    "valueFrom": "arn:aws:secretsmanager:ap-south-2:893097419734:secret:pricesense/serper-api-key"
+                },
+                {
+                    "name": "SHOPIFY_API_KEY",
+                    "valueFrom": "arn:aws:secretsmanager:ap-south-2:893097419734:secret:pricesense/shopify-api-key-0HXILp"
+                },
+                {
+                    "name": "SHOPIFY_API_SECRET",
+                    "valueFrom": "arn:aws:secretsmanager:ap-south-2:893097419734:secret:pricesense/shopify-api-secret-uaaNEA"
+                }
+            ],
+            "logConfiguration": {
+                "logDriver": "awslogs",
+                "options": {
+                    "awslogs-group": "/ecs/pricesense-api",
+                    "awslogs-region": "ap-south-2",
+                    "awslogs-stream-prefix": "ecs"
+                }
+            },
+            "mountPoints": [],
+            "volumesFrom": [],
+            "systemControls": []
+        }
+    ]
+}

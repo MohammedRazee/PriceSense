@@ -5,7 +5,7 @@ Entrypoint: scrape_competitor(competitor_id, db)
 
 Flow:
   1. Load the competitor record (raises ScrapeError if not found or inactive)
-  2. Fetch the fully JS-rendered page HTML via Playwright (headless Chromium)
+  2. Fetch the page via httpx (site_key) or Playwright (css_selector)
   3. Route to the right extraction strategy:
        - If competitor.site_key is set → use the matching site module
        - Else if competitor.css_selector is set → use generic CSS extraction
@@ -15,9 +15,25 @@ Flow:
   6. Return a ScrapeResult summary
 
 discover_selector(url, price_hint):
-  Fetches the page via Playwright and searches for an element whose text
-  contains the user-supplied price value. Returns the best CSS selector for
-  that element so it can be saved to competitor.css_selector.
+  Fetches the page via Playwright and finds the best CSS selector for the
+  product price element using a two-strategy approach:
+
+    Strategy 1 — GBP structural heuristics (preferred):
+      Finds elements whose text contains £, parses to a valid non-zero float,
+      passes all noise/strikethrough/aggregator-text filters, and produces a
+      unique parseable CSS selector. Does NOT rely on class name conventions —
+      works on any UK retail site regardless of CSS framework.
+
+    Strategy 2 — Price hint value matching (fallback):
+      If Strategy 1 finds nothing, searches for an element whose text contains
+      the supplied price digits. Used when Strategy 1 fails (e.g. price only
+      rendered as pence, unusual currency display).
+
+Proxy support:
+  When PROXY_URL is set in config, both _fetch_page_httpx and _fetch_page_attempt
+  route all requests through the configured proxy. Credentials are injected via
+  PROXY_USERNAME / PROXY_PASSWORD. When PROXY_URL is not set, direct connections
+  are used — no behaviour change for sites that already work.
 """
 
 import logging
@@ -34,10 +50,19 @@ from app.core.config import get_settings
 from app.models.competitor import Competitor
 from app.models.price_log import PriceLog
 from app.services.site_modules import SITE_REGISTRY
+from app.services.scrape_utils import (
+    parse_price_string,
+    is_in_noise_section,
+    is_strikethrough_price,
+    selector_is_parseable,
+    SelectorInNoiseError,
+)
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
+
+# ── Data classes / exceptions ─────────────────────────────────────────────────
 
 @dataclass
 class ScrapeResult:
@@ -54,6 +79,8 @@ class ScrapeError(Exception):
     pass
 
 
+# ── Public entrypoints ────────────────────────────────────────────────────────
+
 async def scrape_competitor(competitor_id: int, db: Session) -> ScrapeResult:
     """
     Scrape a single competitor and persist the result.
@@ -68,6 +95,8 @@ async def scrape_competitor(competitor_id: int, db: Session) -> ScrapeResult:
     Raises:
         ScrapeError: competitor not found, inactive, misconfigured,
                      HTTP failure, or price extraction failure.
+        SelectorInNoiseError: saved selector resolves to a noise element.
+                     Caller should clear css_selector and last_scraped_at.
     """
     competitor = db.query(Competitor).filter(Competitor.id == competitor_id).first()
 
@@ -90,7 +119,20 @@ async def scrape_competitor(competitor_id: int, db: Session) -> ScrapeResult:
         html = await _fetch_page_httpx(competitor.url)
     else:
         html = await _fetch_page(competitor.url)
-    price, strategy = _extract_price(html, competitor)
+
+    try:
+        price, strategy = _extract_price(html, competitor)
+    except SelectorInNoiseError:
+        # Saved selector now points at a noise element (site redesign / DOM change).
+        # Clear it so the pipeline re-discovers on the next cycle.
+        competitor.css_selector = None
+        competitor.last_scraped_at = None
+        db.commit()
+        logger.warning(
+            "Competitor %d (%s): selector resolved to noise element — cleared for re-discovery.",
+            competitor_id, competitor.name,
+        )
+        raise
 
     _persist(db, competitor, price)
 
@@ -109,142 +151,351 @@ async def scrape_competitor(competitor_id: int, db: Session) -> ScrapeResult:
     return result
 
 
-async def _fetch_page_httpx(url: str) -> str:
+async def discover_selector(url: str, price_hint: str) -> str:
     """
-    Fetch a page using httpx — fast and lightweight.
-    Used for known site modules (Amazon etc.) that don't need JS rendering
-    and are not blocked by simple HTTP requests.
+    Fetch a page via Playwright and find the CSS selector for the product
+    price element using a two-strategy approach.
 
-    Raises ScrapeError on HTTP errors or network failures.
-    """
-    headers = {
-        "User-Agent": settings.SCRAPE_USER_AGENT,
-        "Accept-Language": "en-GB,en;q=0.9",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Encoding": "gzip, deflate, br",
-        "Connection": "keep-alive",
-        "Upgrade-Insecure-Requests": "1",
-        "Sec-Fetch-Dest": "document",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": "none",
-        "Sec-Fetch-User": "?1",
-        "Cache-Control": "max-age=0",
-    }
-    try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=settings.SCRAPE_REQUEST_TIMEOUT) as client:
-            response = await client.get(url, headers=headers)
-            response.raise_for_status()
-            return response.text
-    except httpx.TimeoutException:
-        raise ScrapeError(f"Request timed out after {settings.SCRAPE_REQUEST_TIMEOUT}s: {url}")
-    except httpx.HTTPStatusError as e:
-        raise ScrapeError(f"HTTP {e.response.status_code} fetching {url}")
-    except httpx.RequestError as e:
-        raise ScrapeError(f"Network error fetching {url}: {e}")
+    Strategy 1 — GBP structural heuristics (preferred):
+      Finds elements whose text contains £, parses to a valid non-zero float,
+      is ≤30 chars, passes all noise/strikethrough/aggregator-text filters,
+      and produces a unique parseable CSS selector. Works on any UK retail site
+      regardless of CSS framework — does not rely on class name conventions.
 
-
-async def _fetch_page(url: str, wait_ms: int = 2000) -> str:
-    """
-    Fetch a fully JS-rendered page using Playwright's headless Chromium.
-
-    Tries with HTTP/2 enabled first (required by Amazon and most sites).
-    If the page returns an HTTP/2 protocol error, retries with HTTP/2 disabled
-    (required by some sites like Nykaa).
+    Strategy 2 — Price hint value matching (fallback):
+      If Strategy 1 finds nothing, searches for an element whose text contains
+      the supplied price digits. Used as a last resort.
 
     Args:
-        url:     The page URL to fetch.
-        wait_ms: Extra milliseconds to wait after networkidle (default 2000).
+        url:        The product page URL to fetch.
+        price_hint: The price string to use as fallback hint, e.g. "439.99".
+                    This is our own product price — it will only match on
+                    competitor pages by coincidence. Strategy 1 is preferred.
+
+    Returns:
+        A CSS selector string, e.g. "#product-price span.amount".
 
     Raises:
-        ScrapeError on navigation timeout, network errors, or browser failures.
+        ScrapeError: if the page can't be fetched or no matching element found
+                     by either strategy.
     """
-    # Try HTTP/2 first, fall back to HTTP/1.1 if needed
-    for disable_http2 in (False, True):
-        result = await _fetch_page_attempt(url, wait_ms=wait_ms, disable_http2=disable_http2)
-        if result is not None:
-            return result
-        if disable_http2:
-            # Both attempts failed
-            break
-        logger.info(f"HTTP/2 attempt failed for {url}, retrying with HTTP/2 disabled")
+    html = await _fetch_page(url, wait_ms=4000)
+    soup = BeautifulSoup(html, "html.parser")
 
-    raise ScrapeError(f"Failed to fetch page after HTTP/2 and HTTP/1.1 attempts: {url}")
+    # ── Strategy 1: GBP content + structural heuristics ──────────────────────
+    selector = _discover_by_gbp_heuristics(soup, url)
+    if selector:
+        logger.info(
+            "discover_selector [S1]: found '%s' for %s", selector, url
+        )
+        return selector
+
+    logger.info(
+        "discover_selector [S1]: no GBP candidate found on %s — trying hint fallback", url
+    )
+
+    # ── Strategy 2: Price hint value matching ─────────────────────────────────
+    if not price_hint:
+        raise ScrapeError(
+            f"Strategy 1 found no GBP price on {url} and no price_hint was supplied."
+        )
+
+    selector = _discover_by_hint(soup, price_hint, url)
+    if selector:
+        logger.info(
+            "discover_selector [S2]: found '%s' using hint '%s' on %s",
+            selector, price_hint, url,
+        )
+        return selector
+
+    raise ScrapeError(
+        f"Could not find price selector on {url}. "
+        f"Strategy 1 (GBP heuristics) and Strategy 2 (hint '{price_hint}') both failed."
+    )
 
 
-async def _fetch_page_attempt(url: str, wait_ms: int, disable_http2: bool) -> str | None:
+# ── Strategy 1 — GBP structural heuristics ───────────────────────────────────
+
+# Text fragments that indicate aggregator/summary price elements, not the
+# primary product price. Elements whose text (lowercased) contains any of
+# these are rejected by Strategy 1.
+_AGGREGATOR_SIGNALS = {"from", "rrp", "save", "saving", "was", "%"}
+
+# Negative class signals: if these appear in an element's own classes or its
+# direct children's classes, the element is a price wrapper, not the price.
+_NEGATIVE_CLASS_SIGNALS = {
+    "compare", "compare-at", "compare_at", "was", "rrp", "original",
+    "old-price", "old_price", "price-old", "price-was", "crossed",
+    "strikethrough", "list-price", "list_price",
+}
+
+
+def _discover_by_gbp_heuristics(soup: BeautifulSoup, url: str) -> str | None:
     """
-    Single fetch attempt. Returns HTML string on success, None on HTTP/2 error
-    (so caller can retry), raises ScrapeError on other failures.
+    Find the product price element using GBP content and structural heuristics.
+
+    An element is a candidate if ALL of the following are true:
+      1. Its text contains '£'
+      2. Its text is ≤ 30 characters (rejects large container elements)
+      3. It contains exactly one '£' symbol (rejects summary elements like
+         "RRP£588 save25% From£439.99")
+      4. Its text does not contain aggregator signals (from/rrp/save/was/%)
+      5. parse_price_string() returns a valid non-zero float
+      6. It is not inside a noise section (is_in_noise_section)
+      7. It is not a strikethrough/was-price element (is_strikethrough_price)
+      8. Its direct children do not carry negative class signals (wrapper guard)
+      9. _build_selector() returns a non-None selector
+     10. That selector is parseable by BeautifulSoup (selector_is_parseable)
+     11. That selector matches exactly one element on the page (unique)
+
+    Among all candidates, picks the one with the lowest position score
+    (earliest in DOM) and fewest children (most leaf-like).
+
+    Returns the selector string, or None if no candidate passes all filters.
     """
-    timeout_ms = int(settings.SCRAPE_REQUEST_TIMEOUT) * 1000
+    all_elements = soup.find_all(True)
+    total_elements = len(all_elements)
+    candidates = []
 
-    base_args = [
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
-        "--disable-dev-shm-usage",
-        "--disable-gpu",
-        "--disable-blink-features=AutomationControlled",
-        "--disable-infobars",
-        "--window-size=1920,1080",
-    ]
-    if disable_http2:
-        base_args.append("--disable-http2")
+    for idx, element in enumerate(all_elements):
+        if element.name in ("script", "style", "meta", "head", "html", "body", "noscript"):
+            continue
 
-    try:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True, args=base_args)
-            context = await browser.new_context(
-                viewport={"width": 1920, "height": 1080},
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/123.0.0.0 Safari/537.36"
-                ),
-                locale="en-GB",
-                timezone_id="Europe/London",
-                extra_http_headers={
-                    "Accept-Language": "en-GB,en;q=0.9",
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-                },
-            )
-            page = await context.new_page()
+        text = element.get_text(strip=True)
+        if not text:
+            continue
 
-            # Block unnecessary resources to speed up load
-            await page.route(
-                "**/*",
-                lambda route: route.abort()
-                if route.request.resource_type in ("image", "media", "font")
-                else route.continue_(),
-            )
+        # Must contain £
+        if "£" not in text:
+            continue
 
-            try:
-                # Try networkidle with a shorter timeout (15s max)
-                # Many sites never reach networkidle due to long-polling
-                networkidle_timeout = min(timeout_ms, 15000)
-                await page.goto(url, wait_until="networkidle", timeout=networkidle_timeout)
-            except PlaywrightTimeout:
-                # Fall back to domcontentloaded — page DOM is ready even if
-                # network activity has not fully settled
-                await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        # Must be short — reject container elements
+        if len(text) > 30:
+            continue
 
-            await page.wait_for_timeout(wait_ms)
-            html = await page.content()
-            await browser.close()
+        # Must contain exactly one £ (rejects "RRP£588 save25% From£439.99")
+        if text.count("£") > 1:
+            continue
 
-            # Detect HTTP/2 error pages (very short HTML with error text)
-            if len(html) < 2000 and "ERR_HTTP2" in html:
-                return None
+        # Must not contain aggregator signals
+        text_lower = text.lower()
+        if any(sig in text_lower for sig in _AGGREGATOR_SIGNALS):
+            continue
 
-            return html
+        # Must parse to a valid non-zero price
+        parsed = parse_price_string(text)
+        if not parsed or parsed <= 0:
+            continue
 
-    except PlaywrightTimeout:
-        raise ScrapeError(f"Page load timed out after {settings.SCRAPE_REQUEST_TIMEOUT}s: {url}")
-    except Exception as e:
-        error_str = str(e)
-        if "ERR_HTTP2" in error_str:
-            return None  # Signal caller to retry with HTTP/2 disabled
-        raise ScrapeError(f"Browser error fetching {url}: {e}")
+        # Must not be inside a noise section
+        if is_in_noise_section(element):
+            logger.debug("discover_selector [S1]: noise section — skipping: %s", text[:40])
+            continue
 
+        # Must not be a strikethrough/was-price element
+        if is_strikethrough_price(element):
+            logger.debug("discover_selector [S1]: strikethrough — skipping: %s", text[:40])
+            continue
+
+        # Wrapper guard: reject elements whose direct children carry negative
+        # class signals (e.g. a <div> wrapping both the sale price and the
+        # compare-at price — the wrapper itself contains "£" but is not the
+        # leaf price element we want)
+        child_has_negative = any(
+            any(sig in cls.lower() for sig in _NEGATIVE_CLASS_SIGNALS for cls in child.get("class", []))
+            for child in element.children
+            if hasattr(child, "get")
+        )
+        if child_has_negative:
+            logger.debug("discover_selector [S1]: negative-class child — skipping: %s", text[:40])
+            continue
+
+        # Build selector — returns None if no unique selector can be built
+        selector = _build_selector(element, soup)
+        if selector is None:
+            logger.debug("discover_selector [S1]: no buildable selector — skipping: %s", text[:40])
+            continue
+
+        # Guard against Tailwind colon-syntax classes crashing BeautifulSoup
+        if not selector_is_parseable(selector, soup):
+            logger.debug("discover_selector [S1]: unparseable selector — skipping: %s", selector)
+            continue
+
+        # Must be unique on the page
+        matches = soup.select(selector)
+        if len(matches) != 1:
+            continue
+
+        position_score = idx / max(total_elements, 1)
+        child_count = len(list(element.children))
+        candidates.append((position_score, child_count, len(text), selector))
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+    return candidates[0][3]
+
+
+# ── Strategy 2 — Price hint value matching ────────────────────────────────────
+
+def _discover_by_hint(soup: BeautifulSoup, price_hint: str, url: str) -> str | None:
+    """
+    Find an element whose text contains the price hint digits.
+
+    This is the original discover_selector logic, now used only as a fallback
+    when Strategy 1 finds nothing. The hint is our own product price — it will
+    only match on a competitor page if they happen to sell at the same price,
+    so this strategy is unreliable as a primary approach.
+
+    Returns the selector string, or None if nothing matches.
+    """
+    hint_clean = price_hint.strip()
+    hint_digits = re.sub(r"[^\d]", "", hint_clean)
+    hint_digits_nodecimal = re.sub(r"[^\d]", "", re.sub(r"\.\d+$", "", hint_clean))
+
+    if not hint_digits:
+        logger.warning("discover_selector [S2]: price hint '%s' contains no digits", price_hint)
+        return None
+
+    all_elements = soup.find_all(True)
+    total_elements = len(all_elements)
+    candidates = []
+
+    for idx, element in enumerate(all_elements):
+        if element.name in ("script", "style", "meta", "head", "html", "body", "noscript"):
+            continue
+
+        text = element.get_text(strip=True)
+        if not text:
+            continue
+
+        text_digits = re.sub(r"[^\d]", "", text)
+
+        matched = False
+        if hint_digits and hint_digits in text_digits:
+            matched = True
+        if not matched and hint_digits_nodecimal and hint_digits_nodecimal in text_digits:
+            matched = True
+        if not matched:
+            continue
+
+        parsed = parse_price_string(text)
+        if parsed is None or parsed == 0.0:
+            continue
+
+        if is_in_noise_section(element):
+            continue
+
+        if is_strikethrough_price(element):
+            continue
+
+        selector = _build_selector(element, soup)
+        if selector is None:
+            continue
+
+        if not selector_is_parseable(selector, soup):
+            continue
+
+        matches = soup.select(selector)
+        is_unique = len(matches) == 1
+        position_score = idx / max(total_elements, 1)
+        child_count = len(list(element.children))
+
+        candidates.append((not is_unique, position_score, child_count, len(text), selector))
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+    return candidates[0][4]
+
+
+# ── Selector building ─────────────────────────────────────────────────────────
+
+def _build_selector(element, soup: BeautifulSoup) -> str | None:
+    """
+    Build the most specific unique CSS selector for a BeautifulSoup element.
+
+    Strategies tried in order (first unique match wins):
+      1. Element's own id              → #element-id
+      2. tag + each class individually → span.price-item--last
+      3. tag + all classes combined    → span.price-item.price-item--sale
+      4. Walk up ancestors (6 levels):
+         a. Ancestor id + element      → #product-price span.amount  (critical for
+                                         Shopify section ids, WooCommerce wrappers)
+         b. Ancestor tag + each class  → div.price__sale span.amount
+         c. Ancestor tag alone         → div span.amount
+
+    Returns None if no unique selector can be built. Callers must handle None
+    and skip the candidate — never save a non-unique fallback selector.
+    """
+    tag = element.name
+    classes = element.get("class", [])
+
+    # Strategy 1: element's own id
+    el_id = element.get("id")
+    if el_id:
+        selector = f"#{el_id}"
+        if selector_is_parseable(selector, soup) and len(soup.select(selector)) == 1:
+            return selector
+
+    if not classes:
+        # No classes and no id — can't build a meaningful selector
+        return None
+
+    if soup is not None:
+        base_with_all_classes = f"{tag}.{'.'.join(classes)}"
+
+        # Strategy 2: tag + each class individually
+        for cls in classes:
+            selector = f"{tag}.{cls}"
+            if selector_is_parseable(selector, soup) and len(soup.select(selector)) == 1:
+                return selector
+
+        # Strategy 3: tag + all classes combined
+        if len(classes) > 1:
+            selector = base_with_all_classes
+            if selector_is_parseable(selector, soup) and len(soup.select(selector)) == 1:
+                return selector
+
+        # Strategy 4: walk up ancestors
+        # Use tag + all classes as the element part of the scoped selector
+        element_part = base_with_all_classes
+
+        ancestor = element.parent
+        for _ in range(6):
+            if ancestor is None or ancestor.name in ("html", "body", None):
+                break
+
+            anc_tag = ancestor.name
+            anc_id = ancestor.get("id")
+            anc_classes = ancestor.get("class", [])
+
+            # 4a: ancestor id (most specific — critical for Shopify/WooCommerce)
+            if anc_id:
+                selector = f"#{anc_id} {element_part}"
+                if selector_is_parseable(selector, soup) and len(soup.select(selector)) == 1:
+                    return selector
+
+            # 4b: ancestor tag + each class
+            for acls in anc_classes:
+                selector = f"{anc_tag}.{acls} {element_part}"
+                if selector_is_parseable(selector, soup) and len(soup.select(selector)) == 1:
+                    return selector
+
+            # 4c: ancestor tag alone
+            selector = f"{anc_tag} {element_part}"
+            if selector_is_parseable(selector, soup) and len(soup.select(selector)) == 1:
+                return selector
+
+            ancestor = ancestor.parent
+
+    # No unique selector found — caller must skip this candidate
+    return None
+
+
+# ── Price extraction ──────────────────────────────────────────────────────────
 
 def _extract_price(html: str, competitor: Competitor) -> tuple[float, str]:
     """
@@ -278,71 +529,41 @@ def _extract_price(html: str, competitor: Competitor) -> tuple[float, str]:
     raise ScrapeError("No extraction strategy available")
 
 
-def _parse_price_string(raw: str) -> float | None:
-    """
-    Parse a price string into a float, handling Indian/international formatting.
-
-    Handles:
-      - "7,989"       → 7989.0   (Indian thousands separator, no decimal)
-      - "7,989.00"    → 7989.0   (Indian thousands separator + decimal)
-      - "1,23,456.00" → 123456.0 (Indian lakh formatting)
-      - "7.989,00"    → 7989.0   (European format — comma is decimal)
-      - "7989"        → 7989.0   (plain integer)
-      - "₹7,989.00"   → 7989.0   (with currency symbol)
-
-    Returns None if the string cannot be parsed as a price.
-    """
-    cleaned = re.sub(r"[^\d.,]", "", raw.strip())
-    if not cleaned:
-        return None
-
-    if "," in cleaned and "." in cleaned:
-        last_comma = cleaned.rfind(",")
-        last_dot = cleaned.rfind(".")
-        if last_dot > last_comma:
-            # e.g. "7,989.00" — dot is decimal, commas are thousands
-            cleaned = cleaned.replace(",", "")
-        else:
-            # e.g. "7.989,00" — comma is decimal, dots are thousands
-            cleaned = cleaned.replace(".", "").replace(",", ".")
-
-    elif "," in cleaned:
-        parts = cleaned.split(",")
-        last_part = parts[-1]
-        if len(parts) > 2:
-            # Multiple commas — Indian lakh format e.g. "1,23,456"
-            cleaned = cleaned.replace(",", "")
-        elif len(last_part) == 3:
-            # "7,989" — thousands separator
-            cleaned = cleaned.replace(",", "")
-        else:
-            # "7,99" — decimal separator (European)
-            cleaned = cleaned.replace(",", ".")
-
-    try:
-        return float(cleaned)
-    except ValueError:
-        return None
-
-
 def _extract_by_css_selector(html: str, selector: str) -> float:
     """
     Find the first element matching selector, parse its text as a price float.
 
+    Post-extraction noise validation: if the matched element is inside a known
+    noise section, raises SelectorInNoiseError so scrape_competitor() can clear
+    the selector for re-discovery on the next pipeline cycle.
+
     Raises:
-        ValueError: if selector finds nothing or the text is not a valid price.
+        SelectorInNoiseError: selector resolves to a noise element.
+        ValueError: selector finds nothing or text is not a valid price.
     """
     soup = BeautifulSoup(html, "html.parser")
+
+    if not selector_is_parseable(selector, soup):
+        raise ValueError(f"CSS selector '{selector}' is not parseable (contains invalid syntax)")
+
     element = soup.select_one(selector)
     if not element:
         raise ValueError(f"CSS selector '{selector}' matched no elements on page")
 
+    # Post-extraction noise check — catches selector drift after site redesigns
+    if is_in_noise_section(element):
+        raise SelectorInNoiseError(
+            f"CSS selector '{selector}' resolved to an element inside a noise section"
+        )
+
     raw = element.get_text(strip=True)
-    price = _parse_price_string(raw)
+    price = parse_price_string(raw)
     if price is None:
         raise ValueError(f"CSS selector '{selector}' found '{raw}' which is not a valid price")
     return price
 
+
+# ── Persistence ───────────────────────────────────────────────────────────────
 
 def _persist(db: Session, competitor: Competitor, price: float) -> None:
     """Write a PriceLog row and update the competitor snapshot fields."""
@@ -363,233 +584,194 @@ def _persist(db: Session, competitor: Competitor, price: float) -> None:
     db.refresh(competitor)
 
 
-async def discover_selector(url: str, price_hint: str) -> str:
+# ── Page fetching ─────────────────────────────────────────────────────────────
+
+async def _fetch_page_httpx(url: str) -> str:
     """
-    Fetch a page via Playwright and find the CSS selector for the element
-    that contains the user-supplied price value.
+    Fetch a page using httpx — fast and lightweight.
+    Used for known site modules (Amazon etc.) that don't need JS rendering.
 
-    Uses a longer wait (4s) to give JS-heavy sites time to render prices.
+    Routes through proxy if PROXY_URL is configured, otherwise direct.
 
-    Args:
-        url:        The product page URL to fetch.
-        price_hint: The price the user sees, e.g. "6,999" or "7,994.00".
-
-    Returns:
-        A CSS selector string, e.g. "div.Nx9bqj" or "span._30jeq3".
-
-    Raises:
-        ScrapeError: if the page can't be fetched or no matching element found.
+    Raises ScrapeError on HTTP errors or network failures.
     """
-    html = await _fetch_page(url, wait_ms=4000)
-    soup = BeautifulSoup(html, "html.parser")
-
-    hint_clean = price_hint.strip()
-    hint_digits = re.sub(r"[^\d]", "", hint_clean)
-    hint_digits_nodecimal = re.sub(r"[^\d]", "", re.sub(r"\.\d+$", "", hint_clean))
-
-    if not hint_digits:
-        raise ScrapeError("Price hint contains no numeric digits")
-
-    candidates = []
-    all_elements = soup.find_all(True)
-    total_elements = len(all_elements)
-
-    for idx, element in enumerate(all_elements):
-        if element.name in ("script", "style", "meta", "head", "html", "body", "noscript"):
-            continue
-
-        text = element.get_text(strip=True)
-        if not text:
-            continue
-
-        text_digits = re.sub(r"[^\d]", "", text)
-
-        matched = False
-        if hint_digits and hint_digits in text_digits:
-            matched = True
-        if not matched and hint_digits_nodecimal and hint_digits_nodecimal in text_digits:
-            matched = True
-        if not matched:
-            continue
-
-        # Skip elements whose parsed price is zero or None
-        parsed = _parse_price_string(text)
-        if parsed is None or parsed == 0.0:
-            continue
-
-        # ── Noise filter: skip elements inside known non-primary sections ──────
-        # Walk up ancestors and check for class/id names that indicate
-        # related products, recommendations, basket summaries, RRP strikethroughs
-        if _is_in_noise_section(element):
-            logger.debug("discover_selector: skipping noise-section element: %s", text[:40])
-            continue
-
-        # ── Skip strikethrough/was-price elements ─────────────────────────────
-        if _is_strikethrough_price(element):
-            logger.debug("discover_selector: skipping strikethrough element: %s", text[:40])
-            continue
-
-        child_count = len(list(element.children))
-        text_length = len(text)
-
-        selector = _build_selector(element, soup)
-        is_unique = len(soup.select(selector)) == 1
-
-        # Position score: elements appearing earlier in the DOM are more likely
-        # to be the primary product price (0.0 = first, 1.0 = last)
-        position_score = idx / max(total_elements, 1)
-
-        # Score tuple — lower is better:
-        # 1. non-unique selector (True > False)
-        # 2. position in DOM (earlier = lower score = better)
-        # 3. child count (fewer children = more leaf-like = better)
-        # 4. text length (shorter = more price-specific)
-        candidates.append((not is_unique, position_score, child_count, text_length, element, selector))
-
-    if not candidates:
-        raise ScrapeError(
-            f"Could not find any element containing '{price_hint}' on the page. "
-            "Double-check the price matches exactly what is shown, without currency symbols."
-        )
-
-    candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
-    selector = candidates[0][5]
-    logger.info("discover_selector: found '%s' for price hint '%s' on %s", selector, price_hint, url)
-    return selector
-
-
-# CSS class/id fragments that indicate noise sections on product pages.
-# Elements inside ancestors with these strings in class or id are skipped.
-_NOISE_SECTION_SIGNALS = {
-    # Related / recommended product carousels
-    "related", "recommended", "recommendation", "similar", "also-viewed",
-    "also_viewed", "also-bought", "upsell", "upsell", "cross-sell", "crosssell",
-    "carousel", "slider", "recently-viewed", "recently_viewed",
-    "people-also", "customers-also", "you-may-also", "you_may",
-    "viewed-products", "product-suggestions", "suggested-products",
-    # Basket / cart summaries
-    "basket-summary", "cart-summary", "order-summary", "mini-cart",
-    "minicart", "mini_cart", "cart-total", "basket-total",
-    # Footer / header noise
-    "site-footer", "site-header", "page-footer", "page-header",
-    "footer-", "header-",
-    # Breadcrumb / navigation price mentions
-    "breadcrumb", "navigation", "nav-",
-    # Klarna / payment instalments
-    "klarna", "clearpay", "laybuy", "afterpay", "paybright",
-    "instalment", "installment", "payment-option",
-}
-
-
-def _is_in_noise_section(element) -> bool:
-    """
-    Walk up ancestors (up to 8 levels) and return True if any ancestor
-    has a class or id that matches a known noise section signal.
-    """
-    ancestor = element.parent
-    for _ in range(8):
-        if ancestor is None or ancestor.name in ("html", "body", None):
-            break
-        # Check id
-        el_id = (ancestor.get("id") or "").lower()
-        for signal in _NOISE_SECTION_SIGNALS:
-            if signal in el_id:
-                return True
-        # Check classes
-        for cls in ancestor.get("class", []):
-            cls_lower = cls.lower()
-            for signal in _NOISE_SECTION_SIGNALS:
-                if signal in cls_lower:
-                    return True
-        ancestor = ancestor.parent
-    return False
-
-
-def _is_strikethrough_price(element) -> bool:
-    """
-    Return True if the element itself or its immediate parent looks like
-    a strikethrough / was-price / RRP element.
-
-    Checks tag name (s, del, strike) and common class name patterns.
-    """
-    # Strikethrough HTML tags
-    if element.name in ("s", "del", "strike"):
-        return True
-    if element.parent and element.parent.name in ("s", "del", "strike"):
-        return True
-
-    # Class-based was/rrp/original price signals
-    price_noise_classes = {
-        "was", "rrp", "original", "old-price", "old_price", "price-old",
-        "price-was", "price_was", "compare", "compare-at", "compare_at",
-        "before", "before-price", "regular-price", "regular_price",
-        "list-price", "list_price", "crossed", "strike", "strikethrough",
-        "price-rrp", "price_rrp", "save", "saving",
+    headers = {
+        "User-Agent": settings.SCRAPE_USER_AGENT,
+        "Accept-Language": "en-GB,en;q=0.9",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Connection": "keep-alive",
+        "Upgrade-Insecure-Requests": "1",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
+        "Cache-Control": "max-age=0",
     }
 
-    for el in (element, element.parent):
-        if el is None:
-            continue
-        for cls in el.get("class", []):
-            cls_lower = cls.lower()
-            for signal in price_noise_classes:
-                if signal in cls_lower:
-                    return True
-    return False
+    proxy_url = _build_proxy_url()
+    proxies = {"http://": proxy_url, "https://": proxy_url} if proxy_url else None
+
+    if proxy_url:
+        logger.debug("_fetch_page_httpx: using proxy for %s", url)
+
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=settings.SCRAPE_REQUEST_TIMEOUT,
+            proxies=proxies,
+        ) as client:
+            response = await client.get(url, headers=headers)
+            response.raise_for_status()
+            return response.text
+    except httpx.TimeoutException:
+        raise ScrapeError(f"Request timed out after {settings.SCRAPE_REQUEST_TIMEOUT}s: {url}")
+    except httpx.HTTPStatusError as e:
+        raise ScrapeError(f"HTTP {e.response.status_code} fetching {url}")
+    except httpx.RequestError as e:
+        raise ScrapeError(f"Network error fetching {url}: {e}")
 
 
-def _build_selector(element, soup: BeautifulSoup = None) -> str:
+async def _fetch_page(url: str, wait_ms: int = 2000) -> str:
     """
-    Build the most specific CSS selector for a BeautifulSoup element.
+    Fetch a fully JS-rendered page using Playwright's headless Chromium.
 
-    Strategy:
-      1. Try tag + each class individually — use if unique on page
-      2. Try tag + all classes combined — use if unique
-      3. Walk up ancestors (up to 4 levels) and try scoping:
-         ancestor_tag.ancestor_class element_tag.element_class
-      4. Fall back to tag + first class
+    Tries with HTTP/2 enabled first. If the page returns an HTTP/2 protocol
+    error, retries with HTTP/2 disabled.
 
-    The uniqueness check prevents returning selectors like span.money that
-    match multiple elements with different values across the page.
+    Routes through proxy if PROXY_URL is configured, otherwise direct.
+
+    Args:
+        url:     The page URL to fetch.
+        wait_ms: Extra milliseconds to wait after page load (default 2000).
+
+    Raises:
+        ScrapeError on navigation timeout, network errors, or browser failures.
     """
-    tag = element.name
-    classes = element.get("class", [])
+    for disable_http2 in (False, True):
+        result = await _fetch_page_attempt(url, wait_ms=wait_ms, disable_http2=disable_http2)
+        if result is not None:
+            return result
+        if disable_http2:
+            break
+        logger.info(f"HTTP/2 attempt failed for {url}, retrying with HTTP/2 disabled")
 
-    if not classes:
-        return tag
+    raise ScrapeError(f"Failed to fetch page after HTTP/2 and HTTP/1.1 attempts: {url}")
 
-    if soup is not None:
-        # Strategy 1: try each class individually
-        for cls in classes:
-            selector = f"{tag}.{cls}"
-            if len(soup.select(selector)) == 1:
-                return selector
 
-        # Strategy 2: combine all classes
-        if len(classes) > 1:
-            combined = ".".join(classes)
-            selector = f"{tag}.{combined}"
-            if len(soup.select(selector)) == 1:
-                return selector
+async def _fetch_page_attempt(url: str, wait_ms: int, disable_http2: bool) -> str | None:
+    """
+    Single Playwright fetch attempt.
 
-        # Strategy 3: walk up ancestors and scope
-        base = f"{tag}.{classes[0]}"
-        ancestor = element.parent
-        for _ in range(4):
-            if ancestor is None or ancestor.name in ("html", "body", None):
-                break
-            anc_tag = ancestor.name
-            anc_classes = ancestor.get("class", [])
-            # Try ancestor tag alone
-            selector = f"{anc_tag} {base}"
-            if len(soup.select(selector)) == 1:
-                return selector
-            # Try ancestor tag + each class
-            for acls in anc_classes:
-                selector = f"{anc_tag}.{acls} {base}"
-                if len(soup.select(selector)) == 1:
-                    return selector
-            ancestor = ancestor.parent
+    Returns HTML string on success, None on HTTP/2 error (so caller can retry),
+    raises ScrapeError on other failures.
 
-    # Fall back to first class
-    return f"{tag}.{classes[0]}"
+    Injects proxy into the Playwright browser context when PROXY_URL is set.
+    """
+    timeout_ms = int(settings.SCRAPE_REQUEST_TIMEOUT) * 1000
+
+    base_args = [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-blink-features=AutomationControlled",
+        "--disable-infobars",
+        "--window-size=1920,1080",
+    ]
+    if disable_http2:
+        base_args.append("--disable-http2")
+
+    proxy_url = _build_proxy_url()
+    proxy_config = None
+    if proxy_url:
+        proxy_config = {"server": proxy_url}
+        if settings.PROXY_USERNAME:
+            proxy_config["username"] = settings.PROXY_USERNAME
+        if settings.PROXY_PASSWORD:
+            proxy_config["password"] = settings.PROXY_PASSWORD
+        logger.debug("_fetch_page_attempt: using proxy for %s", url)
+
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True, args=base_args)
+
+            context_kwargs = dict(
+                viewport={"width": 1920, "height": 1080},
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/123.0.0.0 Safari/537.36"
+                ),
+                locale="en-GB",
+                timezone_id="Europe/London",
+                extra_http_headers={
+                    "Accept-Language": "en-GB,en;q=0.9",
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                },
+            )
+            if proxy_config:
+                context_kwargs["proxy"] = proxy_config
+
+            context = await browser.new_context(**context_kwargs)
+            page = await context.new_page()
+
+            # Block unnecessary resources to speed up load
+            await page.route(
+                "**/*",
+                lambda route: route.abort()
+                if route.request.resource_type in ("image", "media", "font")
+                else route.continue_(),
+            )
+
+            try:
+                networkidle_timeout = min(timeout_ms, 15000)
+                await page.goto(url, wait_until="networkidle", timeout=networkidle_timeout)
+            except PlaywrightTimeout:
+                await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+
+            await page.wait_for_timeout(wait_ms)
+            html = await page.content()
+            await browser.close()
+
+            if len(html) < 2000 and "ERR_HTTP2" in html:
+                return None
+
+            return html
+
+    except PlaywrightTimeout:
+        raise ScrapeError(f"Page load timed out after {settings.SCRAPE_REQUEST_TIMEOUT}s: {url}")
+    except Exception as e:
+        error_str = str(e)
+        if "ERR_HTTP2" in error_str:
+            return None
+        raise ScrapeError(f"Browser error fetching {url}: {e}")
+
+
+# ── Proxy helper ──────────────────────────────────────────────────────────────
+
+def _build_proxy_url() -> str | None:
+    """
+    Build the full proxy URL from config, or return None if proxy is not
+    configured. Credentials are embedded in the URL for httpx compatibility.
+
+    For Playwright, credentials are passed separately in the proxy_config dict
+    (see _fetch_page_attempt) since Playwright's proxy API accepts them as
+    discrete fields.
+
+    Returns:
+        e.g. "http://user:pass@proxy.example.com:8080"
+        or   "http://proxy.example.com:8080"  (no credentials)
+        or   None (proxy not configured)
+    """
+    if not settings.PROXY_URL:
+        return None
+
+    if settings.PROXY_USERNAME and settings.PROXY_PASSWORD:
+        parsed = settings.PROXY_URL
+        # Insert credentials into URL: http://user:pass@host:port
+        if "://" in parsed:
+            scheme, rest = parsed.split("://", 1)
+            return f"{scheme}://{settings.PROXY_USERNAME}:{settings.PROXY_PASSWORD}@{rest}"
+
+    return settings.PROXY_URL

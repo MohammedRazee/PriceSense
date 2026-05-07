@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { sitesApi } from '../api/sites'
+import { sitesApi, shopifyApi } from '../api/sites'
+import { useAuth } from '../context/AuthContext'
 import Spinner from '../components/Spinner'
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -48,7 +49,6 @@ function PipelineProgress({ siteId, onDone }) {
       setStatus(data)
       setError(null)
 
-      // Stop polling when done or failed
       if (data.pipeline_status === 'done' || data.pipeline_status === 'failed') {
         clearInterval(pollRef.current)
         pollRef.current = null
@@ -133,6 +133,129 @@ function PipelineProgress({ siteId, onDone }) {
           Pipeline failed at one of the stages. Check the API logs for details.
         </div>
       )}
+    </div>
+  )
+}
+
+// ── Shopify Sync Banner ───────────────────────────────────────────────────────
+// Shown only to Shopify merchants (shopify_domain is set on their user record).
+// Prominent call-to-action to import products from their store.
+
+function ShopifySyncBanner({ shopDomain, onSyncComplete }) {
+  const [syncing,    setSyncing]    = useState(false)
+  const [result,     setResult]     = useState(null)   // ShopifySyncResult after success
+  const [error,      setError]      = useState(null)
+
+  async function handleSync() {
+    setSyncing(true)
+    setError(null)
+    setResult(null)
+    try {
+      const data = await shopifyApi.sync()
+      setResult(data)
+      if (onSyncComplete) onSyncComplete()
+    } catch (err) {
+      const detail = err.response?.data?.detail || err.message
+      setError(detail)
+    } finally {
+      setSyncing(false)
+    }
+  }
+
+  // Success state — show result summary
+  if (result) {
+    return (
+      <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-5">
+        <div className="flex items-start gap-4">
+          <div className="w-10 h-10 rounded-xl bg-emerald-100 flex items-center justify-center shrink-0">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-5 h-5 text-emerald-600">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+            </svg>
+          </div>
+          <div className="flex-1 min-w-0">
+            <p className="font-semibold text-emerald-800 text-sm">Shopify sync complete</p>
+            <p className="text-emerald-700 text-xs mt-0.5">
+              {result.shopify_products_fetched} products fetched from{' '}
+              <span className="font-medium">{shopDomain}</span> —{' '}
+              {result.shopify_products_created} new, {result.shopify_products_updated} updated.{' '}
+              {result.products_created > 0 && (
+                <span>{result.products_created} PriceSense products created and ready for the pipeline.</span>
+              )}
+            </p>
+          </div>
+          <button
+            onClick={() => setResult(null)}
+            className="p-1 rounded-lg text-emerald-400 hover:text-emerald-600 hover:bg-emerald-100 transition-colors shrink-0"
+            aria-label="Dismiss"
+          >
+            <svg viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
+              <path fillRule="evenodd" d="M4.293 4.293a1 1 0 011.414 0L10 8.586l4.293-4.293a1 1 0 111.414 1.414L11.414 10l4.293 4.293a1 1 0 01-1.414 1.414L10 11.414l-4.293 4.293a1 1 0 01-1.414-1.414L8.586 10 4.293 5.707a1 1 0 010-1.414z" clipRule="evenodd" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  // Default CTA state
+  return (
+    <div className="rounded-2xl border-2 border-indigo-200 bg-gradient-to-br from-indigo-50 to-violet-50 p-5">
+      <div className="flex items-start gap-4">
+        {/* Shopify bag icon */}
+        <div className="w-12 h-12 rounded-xl bg-indigo-600 flex items-center justify-center shrink-0 shadow-sm">
+          <svg viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="1.8" className="w-6 h-6">
+            <path strokeLinecap="round" strokeLinejoin="round" d="M16 11V7a4 4 0 00-8 0v4M5 9h14l1 12H4L5 9z" />
+          </svg>
+        </div>
+
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <p className="font-display font-bold text-indigo-900 text-base">
+              Import your Shopify products
+            </p>
+            <span className="inline-flex items-center text-xs font-medium bg-indigo-100 text-indigo-700 rounded-full px-2 py-0.5">
+              {shopDomain}
+            </span>
+          </div>
+          <p className="text-sm text-indigo-700 mt-1 leading-relaxed">
+            Pull all your products directly from Shopify — no manual entry needed.
+            PriceSense will automatically set up each product so you can run
+            competitor discovery straight away.
+          </p>
+
+          {error && (
+            <p className="mt-2 text-xs text-rose-600 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+              {error}
+            </p>
+          )}
+
+          <div className="mt-4 flex items-center gap-3 flex-wrap">
+            <button
+              onClick={handleSync}
+              disabled={syncing}
+              className="inline-flex items-center gap-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 disabled:cursor-not-allowed text-white font-semibold text-sm rounded-xl px-5 py-2.5 transition-colors shadow-sm"
+            >
+              {syncing ? (
+                <>
+                  <Spinner size="sm" />
+                  Syncing products…
+                </>
+              ) : (
+                <>
+                  {/* Sync arrows icon */}
+                  <svg viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
+                    <path fillRule="evenodd" d="M4 2a1 1 0 011 1v2.101a7.002 7.002 0 0111.601 2.566 1 1 0 11-1.885.666A5.002 5.002 0 005.999 7H9a1 1 0 010 2H4a1 1 0 01-1-1V3a1 1 0 011-1zm.008 9.057a1 1 0 011.276.61A5.002 5.002 0 0014.001 13H11a1 1 0 110-2h5a1 1 0 011 1v5a1 1 0 11-2 0v-2.101a7.002 7.002 0 01-11.601-2.566 1 1 0 01.61-1.276z" clipRule="evenodd" />
+                  </svg>
+                  Sync products from Shopify
+                </>
+              )}
+            </button>
+            <p className="text-xs text-indigo-500">
+              Safe to run multiple times — existing products are updated, not duplicated.
+            </p>
+          </div>
+        </div>
+      </div>
     </div>
   )
 }
@@ -230,30 +353,23 @@ function SiteCard({ site, onDeleted, onPipelineStarted }) {
             onClick={handleRunPipeline}
             disabled={launching || isRunning}
           >
-            {launching
-              ? <><Spinner size="sm" /> Starting…</>
-              : isRunning
-              ? <><Spinner size="sm" /> Running…</>
-              : isDone
-              ? '↺ Re-run'
-              : 'Run Pipeline'
-            }
+            {launching ? <Spinner size="sm" /> : null}
+            {isRunning ? 'Running…' : isFailed ? 'Retry pipeline' : isDone ? 'Re-run pipeline' : 'Run pipeline'}
           </button>
 
           <button
-            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 transition-colors"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 transition-colors disabled:opacity-40"
             onClick={handleDelete}
             disabled={deleting || isRunning}
             title="Delete site"
           >
-            {deleting
-              ? <Spinner size="sm" />
-              : (
-                <svg viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
-                  <path fillRule="evenodd" d="M9 2a1 1 0 00-.894.553L7.382 4H4a1 1 0 000 2v10a2 2 0 002 2h8a2 2 0 002-2V6a1 1 0 100-2h-3.382l-.724-1.447A1 1 0 0011 2H9zM7 8a1 1 0 012 0v6a1 1 0 11-2 0V8zm5-1a1 1 0 00-1 1v6a1 1 0 102 0V8a1 1 0 00-1-1z" clipRule="evenodd" />
-                </svg>
-              )
-            }
+            {deleting ? (
+              <Spinner size="sm" />
+            ) : (
+              <svg viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
+                <path fillRule="evenodd" d="M9 2a1 1 0 00-.894.553L7.382 4H4a1 1 0 000 2v10a2 2 0 002 2h8a2 2 0 002-2V6a1 1 0 100-2h-3.382l-.724-1.447A1 1 0 0011 2H9zM7 8a1 1 0 012 0v6a1 1 0 11-2 0V8zm5-1a1 1 0 00-1 1v6a1 1 0 102 0V8a1 1 0 00-1-1z" clipRule="evenodd" />
+              </svg>
+            )}
           </button>
         </div>
       </div>
@@ -264,7 +380,6 @@ function SiteCard({ site, onDeleted, onPipelineStarted }) {
           siteId={site.id}
           onDone={(finalStatus) => {
             setPipelineDone(true)
-            // Keep showing status so user sees the final state
           }}
         />
       )}
@@ -279,7 +394,6 @@ function AddSiteModal({ onClose, onCreated }) {
   const [error,   setError]   = useState(null)
   const [loading, setLoading] = useState(false)
 
-  // Auto-fill name from URL when URL is typed
   function handleUrlChange(e) {
     const url = e.target.value
     setForm(f => ({
@@ -384,10 +498,14 @@ function AddSiteModal({ onClose, onCreated }) {
 // ── Page ──────────────────────────────────────────────────────────────────────
 
 export default function Sites() {
+  const { user, loading: authLoading } = useAuth()
   const [sites,   setSites]   = useState([])
   const [loading, setLoading] = useState(true)
   const [error,   setError]   = useState(null)
   const [showAdd, setShowAdd] = useState(false)
+
+  // Derived — set when user authenticated via Shopify OAuth
+  const shopDomain = user?.shopify_domain || null
 
   const loadSites = useCallback(async () => {
     setLoading(true)
@@ -404,7 +522,7 @@ export default function Sites() {
 
   useEffect(() => { loadSites() }, [loadSites])
 
-  if (loading) return (
+  if (authLoading || loading) return (
     <div className="flex items-center justify-center py-24">
       <Spinner size="lg" />
     </div>
@@ -417,16 +535,29 @@ export default function Sites() {
         <div>
           <h1 className="page-title">My Sites</h1>
           <p className="text-sm text-slate-400 mt-0.5">
-            Add your store and run the pipeline to automatically discover products and competitors.
+            {shopDomain
+              ? 'Import your products from Shopify, then run the pipeline to discover competitors.'
+              : 'Add your store and run the pipeline to automatically discover products and competitors.'}
           </p>
         </div>
-        <button className="btn-primary" onClick={() => setShowAdd(true)}>
-          <svg viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
-            <path fillRule="evenodd" d="M10 3a1 1 0 011 1v5h5a1 1 0 110 2h-5v5a1 1 0 11-2 0v-5H4a1 1 0 110-2h5V4a1 1 0 011-1z" clipRule="evenodd" />
-          </svg>
-          Add site
-        </button>
+        {/* Only show the manual "Add site" button for non-Shopify users */}
+        {!shopDomain && (
+          <button className="btn-primary" onClick={() => setShowAdd(true)}>
+            <svg viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
+              <path fillRule="evenodd" d="M10 3a1 1 0 011 1v5h5a1 1 0 110 2h-5v5a1 1 0 11-2 0v-5H4a1 1 0 110-2h5V4a1 1 0 011-1z" clipRule="evenodd" />
+            </svg>
+            Add site
+          </button>
+        )}
       </div>
+
+      {/* ── Shopify sync banner — shown only to Shopify merchants ── */}
+      {shopDomain && (
+        <ShopifySyncBanner
+          shopDomain={shopDomain}
+          onSyncComplete={loadSites}
+        />
+      )}
 
       {error && (
         <div className="card p-6 text-center">
@@ -443,13 +574,19 @@ export default function Sites() {
               <path strokeLinecap="round" strokeLinejoin="round" d="M12 21a9.004 9.004 0 008.716-6.747M12 21a9.004 9.004 0 01-8.716-6.747M12 21c2.485 0 4.5-4.03 4.5-9S14.485 3 12 3m0 18c-2.485 0-4.5-4.03-4.5-9S9.515 3 12 3m0 0a8.997 8.997 0 017.843 4.582M12 3a8.997 8.997 0 00-7.843 4.582m15.686 0A11.953 11.953 0 0112 10.5c-2.998 0-5.74-1.1-7.843-2.918m15.686 0A8.959 8.959 0 0121 12c0 .778-.099 1.533-.284 2.253M3 12a8.96 8.96 0 00.299 2.253" />
             </svg>
           </div>
-          <h3 className="font-display font-semibold text-slate-700 mb-1">No sites yet</h3>
+          <h3 className="font-display font-semibold text-slate-700 mb-1">
+            {shopDomain ? 'No products synced yet' : 'No sites yet'}
+          </h3>
           <p className="text-sm text-slate-400 mb-4">
-            Add your store URL and run the pipeline to get started.
+            {shopDomain
+              ? 'Use the sync button above to import your products from Shopify.'
+              : 'Add your store URL and run the pipeline to get started.'}
           </p>
-          <button className="btn-primary mx-auto" onClick={() => setShowAdd(true)}>
-            Add your site
-          </button>
+          {!shopDomain && (
+            <button className="btn-primary mx-auto" onClick={() => setShowAdd(true)}>
+              Add your site
+            </button>
+          )}
         </div>
       ) : (
         <div className="space-y-4">
@@ -459,7 +596,6 @@ export default function Sites() {
               site={site}
               onDeleted={id => setSites(prev => prev.filter(s => s.id !== id))}
               onPipelineStarted={() => {
-                // Refresh list after pipeline starts to pick up new pipeline_status
                 setTimeout(loadSites, 500)
               }}
             />

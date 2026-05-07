@@ -3,9 +3,32 @@ import { authApi } from '../api/auth'
 
 const AuthContext = createContext(null)
 
+/**
+ * Read the initial token from either:
+ *   1. ?token= query param in the URL  — set by the Shopify OAuth callback redirect
+ *   2. localStorage 'ps_token'         — set by the normal login flow
+ *
+ * If a token is found in the URL we persist it to localStorage immediately
+ * and strip it from the URL so it doesn't linger in browser history.
+ */
+function getInitialToken() {
+  const params = new URLSearchParams(window.location.search)
+  const urlToken = params.get('token')
+  if (urlToken) {
+    localStorage.setItem('ps_token', urlToken)
+    // Remove ?token= from the URL without triggering a page reload
+    params.delete('token')
+    const newSearch = params.toString()
+    const newUrl = window.location.pathname + (newSearch ? `?${newSearch}` : '')
+    window.history.replaceState({}, '', newUrl)
+    return urlToken
+  }
+  return localStorage.getItem('ps_token') || null
+}
+
 export function AuthProvider({ children }) {
-  const [token, setToken]   = useState(() => localStorage.getItem('ps_token') || null)
-  const [user, setUser]     = useState(null)
+  const [token, setToken]     = useState(getInitialToken)
+  const [user, setUser]       = useState(null)
   const [loading, setLoading] = useState(true)  // true until first /me check resolves
 
   // Whenever the token changes, fetch /me to populate user state

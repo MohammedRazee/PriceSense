@@ -14,11 +14,19 @@ http.interceptors.request.use(config => {
   return config
 })
 
-// Normalise error messages for UI consumption
+// Normalise error messages for UI consumption.
+// If detail is an object (e.g. latch_failed response), preserve it on err.response
+// so individual handlers can inspect it — don't flatten to a string.
 http.interceptors.response.use(
   res => res,
   err => {
     const detail = err.response?.data?.detail
+    if (typeof detail === 'object' && detail !== null && !Array.isArray(detail)) {
+      // Preserve the full response so callers can check err.response.data.detail
+      const error = new Error(detail.message || 'Request failed')
+      error.response = err.response
+      return Promise.reject(error)
+    }
     const message =
       typeof detail === 'string'
         ? detail

@@ -23,3 +23,15 @@ export const sitesApi = {
 export const suggestedPriceApi = {
   get: (productId) => http.get(`/analytics/products/${productId}/suggested-price`).then(r => r.data),
 }
+
+// ── Shopify Product Sync (Phase 3.2) ──────────────────────────────────────────
+
+export const shopifyApi = {
+  // Trigger a full product sync from the merchant's Shopify store.
+  // POST /shopify/sync — returns ShopifySyncResult
+  sync:        () => http.post('/shopify/sync').then(r => r.data),
+
+  // List all previously synced Shopify products for the current merchant.
+  // GET /shopify/products — returns ShopifyProductRead[]
+  listProducts: () => http.get('/shopify/products').then(r => r.data),
+}

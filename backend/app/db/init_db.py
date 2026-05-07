@@ -1,9 +1,18 @@
-from app.db.session import engine, Base
-
-# Import all models so SQLAlchemy registers them before create_all
-from app.models import user, product, competitor, price_log  # noqa: F401
-from app.models import tracked_site  # noqa: F401  ← Tier 1 models
+from alembic.config import Config
+from alembic import command
+import os
 
 
-def init_db():
-    Base.metadata.create_all(bind=engine)
+def init_db() -> None:
+    """
+    Run all pending Alembic migrations on startup.
+    Safe to call on every container start — Alembic is idempotent.
+    Replaces the old Base.metadata.create_all() call.
+    """
+    # alembic.ini lives at /app/alembic.ini inside the container (same dir as this runs from)
+    alembic_cfg = Config(os.path.join(os.path.dirname(__file__), "..", "..", "alembic.ini"))
+    alembic_cfg.set_main_option(
+        "script_location",
+        os.path.join(os.path.dirname(__file__), "..", "..", "alembic"),
+    )
+    command.upgrade(alembic_cfg, "head")

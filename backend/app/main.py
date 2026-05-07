@@ -3,6 +3,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.db.init_db import init_db
+import app.models  # noqa: F401 — ensures all models are registered before requests
 from app.api.router import api_router
 from app.scheduler import start_scheduler, stop_scheduler
 

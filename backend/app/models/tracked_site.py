@@ -35,6 +35,14 @@ class TrackedSite(Base):
         cascade="all, delete-orphan",
     )
 
+    # Products promoted from this site's crawl or Shopify sync.
+    # Products are NOT deleted when the site is deleted (SET NULL on site_id FK).
+    products = relationship(
+        "Product",
+        back_populates="site",
+        cascade="none",
+    )
+
 
 class DiscoveredProduct(Base):
     __tablename__ = "discovered_products"
@@ -47,6 +55,9 @@ class DiscoveredProduct(Base):
     price = Column(Float, nullable=True)
     raw_price_text = Column(String, nullable=True)
     image_url = Column(String, nullable=True)
+    # Pipe-separated breadcrumb category names, e.g. "Bathroom|Showers|Shower Trays"
+    # Set by site_crawler.py during T1. Read by pipeline.py on promotion to Product.
+    tags_raw = Column(String, nullable=True)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 

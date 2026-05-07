@@ -1,10 +1,10 @@
 """
 Tier 2 — Competitor Discovery Service
-Searches Serper.dev for competitor URLs for each DiscoveredProduct on a site,
-then auto-creates Competitor records feeding into the Tier 3 scraping engine.
 
-If a DiscoveredProduct has no matching Product record, one is auto-created
-using the name and price from the Tier 1 crawl.
+Two entry points:
+  run_discovery(site_id, db)      — discovers competitors for all products on a site
+  discover_for_product(product, db) — discovers competitors for a single product
+                                      works for manually created products with no site
 """
 
 import logging
@@ -26,25 +26,18 @@ MAX_COMPETITORS_PER_PRODUCT = 3
 
 # ── URL cleaning ──────────────────────────────────────────────────────────────
 
-# Tracking/referral parameters that cause inconsistent page states.
 TRACKING_PARAMS = {
     "srsltid", "utm_source", "utm_medium", "utm_campaign",
     "utm_term", "utm_content", "gclid", "gbraid", "wbraid",
     "fbclid", "msclkid", "ref", "referrer", "aff", "affiliate",
 }
 
-# ── URL quality filtering ─────────────────────────────────────────────────────
-
-# TLDs that indicate non-UK foreign sites — unlikely to be relevant competitors
-# for a UK seller. We still allow .com since many UK retailers use it.
 FOREIGN_TLDS = {
     ".it", ".fr", ".de", ".es", ".nl", ".pl", ".ru", ".cn", ".jp",
     ".br", ".au", ".in", ".mx", ".kr", ".se", ".no", ".dk", ".fi",
     ".pt", ".ro", ".cz", ".hu", ".gr", ".tr", ".za", ".sg", ".hk",
 }
 
-# Path patterns that indicate listing/search/category pages rather than
-# individual product pages. We want product pages only.
 NON_PRODUCT_PATH_PATTERNS = [
     r"/search",
     r"/category",
@@ -52,10 +45,10 @@ NON_PRODUCT_PATH_PATTERNS = [
     r"/browse",
     r"/listing",
     r"/results",
-    r"/srpsearch",      # Gumtree search
-    r"/for-sale/",      # Gumtree classifieds
-    r"/c/",             # common category prefix (e.g. tapwarehouse.com/c/...)
-    r"/collections/",   # Shopify collections
+    r"/srpsearch",
+    r"/for-sale/",
+    r"/c/",
+    r"/collections/",
     r"/shop/",
     r"\?q=",
     r"\?s=",
@@ -64,7 +57,6 @@ NON_PRODUCT_PATH_PATTERNS = [
     r"\?keyword",
 ]
 
-# Domains that are classifieds, aggregators, or otherwise not direct retailers
 EXCLUDED_DOMAINS = {
     "gumtree.com",
     "ebay.co.uk",
@@ -87,13 +79,11 @@ EXCLUDED_DOMAINS = {
 
 
 def _root_domain(url: str) -> str:
-    """Return bare domain without www., e.g. 'amazon.co.uk'."""
     host = urlparse(url).netloc.lower()
     return host.removeprefix("www.")
 
 
 def _clean_url(url: str) -> str:
-    """Strip known tracking/referral query parameters from a URL."""
     try:
         parsed = urlparse(url)
         original_params = parse_qs(parsed.query, keep_blank_values=True)
@@ -106,69 +96,41 @@ def _clean_url(url: str) -> str:
             parsed.scheme, parsed.netloc, parsed.path,
             parsed.params, new_query, parsed.fragment,
         ))
-        if cleaned != url:
-            logger.debug("Cleaned URL: %s → %s", url, cleaned)
         return cleaned
     except Exception:
         return url
 
 
 def _is_product_page_url(url: str) -> bool:
-    """
-    Return True if the URL looks like a specific product page.
-
-    Rejects:
-    - Foreign TLD domains (non-UK, non-.com)
-    - Known excluded domains (classifieds, aggregators)
-    - URLs whose path matches listing/search/category patterns
-    """
     try:
         parsed = urlparse(url)
         domain = parsed.netloc.lower().removeprefix("www.")
         path = parsed.path.lower()
         query = parsed.query.lower()
 
-        # Reject excluded domains
         for excluded in EXCLUDED_DOMAINS:
             if domain == excluded or domain.endswith("." + excluded):
-                logger.debug("Rejected excluded domain: %s", domain)
                 return False
 
-        # Reject foreign TLDs
         for tld in FOREIGN_TLDS:
             if domain.endswith(tld):
-                logger.debug("Rejected foreign TLD domain: %s", domain)
                 return False
 
-        # Reject listing/search/category path patterns
         full_path_and_query = path + ("?" + query if query else "")
         for pattern in NON_PRODUCT_PATH_PATTERNS:
             if re.search(pattern, full_path_and_query):
-                logger.debug(
-                    "Rejected non-product URL pattern '%s': %s", pattern, url
-                )
                 return False
 
         return True
-
     except Exception:
-        return True  # If parsing fails, allow through and let scraper handle it
+        return True
 
 
 def _build_query(product_name: str) -> str:
-    """
-    Build a UK-targeted search query.
-    Quotes the product name so Serper treats it as an exact phrase,
-    then appends 'buy uk' to surface retail product pages.
-    """
     return f'"{product_name}" buy uk'
 
 
 async def _search_serper(query: str) -> list[dict]:
-    """
-    Call Serper.dev and return the organic results list.
-    Returns [] on any error so a single bad search never aborts the whole run.
-    """
     if not settings.SERPER_API_KEY:
         raise RuntimeError("SERPER_API_KEY is not set in environment variables.")
 
@@ -202,14 +164,6 @@ def _pick_top_competitors(
     seller_domain: str,
     existing_domains: set[str],
 ) -> list[dict]:
-    """
-    From Serper organic results, return up to MAX_COMPETITORS_PER_PRODUCT
-    results that pass all quality filters:
-    - Not the seller's own domain
-    - Not already used in this discovery run
-    - One per domain
-    - Passes _is_product_page_url() check (UK domain, not a listing/search page)
-    """
     seen_domains: set[str] = set()
     picked: list[dict] = []
 
@@ -218,10 +172,8 @@ def _pick_top_competitors(
         if not url:
             continue
 
-        # Clean tracking params first
         url = _clean_url(url)
 
-        # Quality filter — reject foreign sites, classifieds, category pages
         if not _is_product_page_url(url):
             continue
 
@@ -229,10 +181,8 @@ def _pick_top_competitors(
 
         if domain == seller_domain:
             continue
-
         if domain in existing_domains:
             continue
-
         if domain in seen_domains:
             continue
 
@@ -250,10 +200,6 @@ def _get_or_create_product(
     owner_id: int,
     db: Session,
 ) -> tuple[Product, bool]:
-    """
-    Find an existing Product by name (case-insensitive, scoped to owner),
-    or create one from the DiscoveredProduct data.
-    """
     product = (
         db.query(Product)
         .filter(
@@ -282,14 +228,100 @@ def _get_or_create_product(
     return product, True
 
 
+# ── Product-level discovery (single product, no site required) ────────────────
+
+async def discover_for_product(product: Product, db: Session) -> dict:
+    """
+    Run competitor discovery for a single Product record.
+
+    Works for manually created products with no site_id.
+    Uses the product name to build a Serper query.
+    Skips the seller's own domain if the product has a site with a URL.
+
+    Returns a dict with competitors_found count.
+    """
+    logger.info(
+        "Product-level discovery for product %d ('%s')", product.id, product.name
+    )
+
+    # Determine seller domain — use site URL if available, otherwise no exclusion
+    seller_domain = ""
+    if product.site_id:
+        site = db.query(TrackedSite).filter(TrackedSite.id == product.site_id).first()
+        if site and site.url:
+            seller_domain = _root_domain(site.url)
+
+    # Get existing competitor domains to avoid duplicates
+    existing_competitors = (
+        db.query(Competitor)
+        .filter(Competitor.product_id == product.id)
+        .all()
+    )
+    existing_domains = {_root_domain(c.url) for c in existing_competitors}
+
+    query = _build_query(product.name)
+    logger.info("Searching Serper: %s", query)
+
+    try:
+        organic = await _search_serper(query)
+    except RuntimeError as e:
+        raise e
+    except Exception as e:
+        logger.error("Serper search failed for product %d: %s", product.id, e)
+        return {"competitors_found": 0, "error": str(e)}
+
+    picks = _pick_top_competitors(organic, seller_domain, existing_domains)
+
+    if not picks:
+        logger.info(
+            "No qualifying competitors found for product %d ('%s')",
+            product.id, product.name
+        )
+        return {"competitors_found": 0}
+
+    created = 0
+    for pick in picks:
+        domain = _root_domain(pick["link"])
+        existing_domains.add(domain)
+
+        already_exists = (
+            db.query(Competitor)
+            .filter(
+                Competitor.product_id == product.id,
+                Competitor.url == pick["link"],
+            )
+            .first()
+        )
+        if already_exists:
+            continue
+
+        competitor = Competitor(
+            product_id=product.id,
+            url=pick["link"],
+            name=pick["title"] or domain,
+            site_key=None,
+            css_selector=None,
+        )
+        db.add(competitor)
+        created += 1
+        logger.info(
+            "Created competitor for product %d: %s", product.id, pick["link"]
+        )
+
+    db.commit()
+    logger.info(
+        "Product-level discovery complete for product %d — %d competitors created",
+        product.id, created
+    )
+    return {"competitors_found": created}
+
+
+# ── Site-level discovery (all products on a site) ─────────────────────────────
+
 async def run_discovery(site_id: int, db: Session) -> dict:
     """
-    Main entry point.
-    For every DiscoveredProduct on the site:
-      1. Find or auto-create a matching Product record
-      2. Search Serper for competitor URLs
-      3. Filter to UK product pages only
-      4. Create Competitor records with clean URLs
+    Discovers competitors for all DiscoveredProducts on a site.
+    Called by the full pipeline (T1 → T2 → T3).
     """
     site: TrackedSite | None = db.query(TrackedSite).filter(
         TrackedSite.id == site_id
@@ -297,7 +329,7 @@ async def run_discovery(site_id: int, db: Session) -> dict:
     if not site:
         raise ValueError(f"Site {site_id} not found.")
 
-    seller_domain = _root_domain(site.url)
+    seller_domain = _root_domain(site.url) if site.url else ""
     discovered_products: list[DiscoveredProduct] = (
         db.query(DiscoveredProduct)
         .filter(DiscoveredProduct.site_id == site_id)
@@ -355,10 +387,6 @@ async def run_discovery(site_id: int, db: Session) -> dict:
                 .first()
             )
             if already_exists:
-                logger.info(
-                    "Competitor already exists for product %d: %s",
-                    product.id, pick["link"],
-                )
                 continue
 
             competitor = Competitor(
@@ -370,7 +398,6 @@ async def run_discovery(site_id: int, db: Session) -> dict:
             )
             db.add(competitor)
             stats["competitors_created"] += 1
-            logger.info("Created competitor: %s → %s", dp.name, pick["link"])
 
         db.commit()
 

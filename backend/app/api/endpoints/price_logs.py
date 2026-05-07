@@ -9,7 +9,7 @@ from app.models.price_log import PriceLog
 from app.schemas.price_log import PriceLogRead
 from app.services.auth import get_current_user
 
-router = APIRouter(prefix="/price-logs", tags=["Price Logs"])
+router = APIRouter()
 
 
 @router.get("/competitor/{competitor_id}", response_model=list[PriceLogRead])

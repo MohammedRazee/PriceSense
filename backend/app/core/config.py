@@ -26,6 +26,29 @@ class Settings(BaseSettings):
     # Serper
     SERPER_API_KEY: str = ""
 
+    # Proxy (optional — residential proxy for bot-blocked sites)
+    # When PROXY_URL is not set, all scraping uses direct connections.
+    # When set, both httpx and Playwright route through this proxy.
+    # Supported formats:
+    #   http://proxy.example.com:8080
+    #   http://user:pass@proxy.example.com:8080  (credentials embedded)
+    # If credentials are supplied separately via PROXY_USERNAME / PROXY_PASSWORD,
+    # they take precedence over any credentials embedded in PROXY_URL.
+    PROXY_URL: str = ""
+    PROXY_USERNAME: str = ""
+    PROXY_PASSWORD: str = ""
+
+    # Shopify App credentials (Phase 3)
+    # Obtained from the Shopify Partners dashboard → App → Client credentials.
+    # Required for OAuth flow. Leave blank in local dev until testing OAuth.
+    SHOPIFY_API_KEY: str = ""
+    SHOPIFY_API_SECRET: str = ""
+
+    # Public URL of this application — used as the OAuth redirect_uri base.
+    # Local dev: http://localhost:8000
+    # Production: http://pricesense-alb-1732027809.ap-south-2.elb.amazonaws.com
+    APP_URL: str = ""
+
     class Config:
         env_file = ".env"
 
