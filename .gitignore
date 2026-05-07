@@ -34,3 +34,7 @@ Thumbs.db
 node_modules/
 .next/
 dist/
+
+debug_*.py
+*.html
+body.json
